@@ -10,13 +10,9 @@ const path = require('node:path');
 const { BridgeServer } = require('../eagle-plugin/desktop/bridgeServer');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
-const ENGINE_EXE = path.join(
-  ROOT_DIR,
-  'eagle-plugin',
-  'bin',
-  'win32-x64',
-  'desktop-engine.exe'
-);
+const ENGINE_EXE =
+  process.env.EAGLE_SYNC_ENGINE_EXE ||
+  path.join(ROOT_DIR, 'eagle-plugin', 'bin', 'win32-x64', 'desktop-engine.exe');
 
 function logStep(step, msg) {
   console.log(`[verify-phase1] [${step}] ${msg}`);
@@ -35,6 +31,79 @@ async function waitForCondition(fn, { timeoutMs = 5000, intervalMs = 50, label =
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
+}
+
+function buildMinimalJpegWithExif() {
+  const tiff = [];
+  const pushU16 = (v) => tiff.push(v & 0xff, (v >> 8) & 0xff);
+  const pushU32 = (v) => tiff.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff);
+  const pushBytes = (str) => {
+    for (let i = 0; i < str.length; i += 1) tiff.push(str.charCodeAt(i));
+    tiff.push(0);
+  };
+  const pushEntry = (tag, type, count, val) => {
+    pushU16(tag);
+    pushU16(type);
+    pushU32(count);
+    pushU32(val);
+  };
+
+  // TIFF little-endian header
+  tiff.push(0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00);
+
+  const make = 'SONY';
+  const model = 'ILCE-7M4';
+  const software = 'EagleTest';
+  const dtOrig = '2026:12:01 14:30:00';
+  const lens = 'FE 35mm F1.4 GM';
+
+  const ifd0Off = 8;
+  const ifd0Size = 2 + 4 * 12 + 4;
+  const makeOff = ifd0Off + ifd0Size;
+  const modelOff = makeOff + make.length + 1;
+  const swOff = modelOff + model.length + 1;
+  const exifIfdOff = swOff + software.length + 1;
+
+  const exifIfdSize = 2 + 6 * 12 + 4;
+  const expOff = exifIfdOff + exifIfdSize;
+  const fnumOff = expOff + 8;
+  const dtOff = fnumOff + 8;
+  const focalOff = dtOff + dtOrig.length + 1;
+  const lensOff = focalOff + 8;
+
+  pushU16(4);
+  pushEntry(0x010f, 2, make.length + 1, makeOff);
+  pushEntry(0x0110, 2, model.length + 1, modelOff);
+  pushEntry(0x0131, 2, software.length + 1, swOff);
+  pushEntry(0x8769, 4, 1, exifIfdOff);
+  pushU32(0);
+
+  pushBytes(make);
+  pushBytes(model);
+  pushBytes(software);
+
+  pushU16(6);
+  pushEntry(0x829a, 5, 1, expOff);
+  pushEntry(0x829d, 5, 1, fnumOff);
+  pushEntry(0x8827, 3, 1, 100);
+  pushEntry(0x9003, 2, dtOrig.length + 1, dtOff);
+  pushEntry(0x920a, 5, 1, focalOff);
+  pushEntry(0xa434, 2, lens.length + 1, lensOff);
+  pushU32(0);
+
+  pushU32(1);
+  pushU32(250);
+  pushU32(18);
+  pushU32(10);
+  pushBytes(dtOrig);
+  pushU32(35);
+  pushU32(1);
+  pushBytes(lens);
+
+  const app1 = Buffer.concat([Buffer.from('Exif\0\0', 'ascii'), Buffer.from(tiff)]);
+  const lenBuf = Buffer.alloc(2);
+  lenBuf.writeUInt16BE(app1.length + 2, 0);
+  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1]), lenBuf, app1, Buffer.from([0xff, 0xd9])]);
 }
 
 function createTempLibraryFixture(baseDir) {
@@ -88,7 +157,7 @@ function createTempLibraryFixture(baseDir) {
   fs.mkdirSync(item2Dir, { recursive: true });
 
   const item2ThumbBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
-  const item2FileBytes = Buffer.from('UNFILED_JPG_CONTENT_BYTES', 'utf8');
+  const item2FileBytes = buildMinimalJpegWithExif();
 
   fs.writeFileSync(path.join(item2Dir, '未归档素材_thumbnail.png'), item2ThumbBytes);
   fs.writeFileSync(path.join(item2Dir, '未归档素材.jpg'), item2FileBytes);
@@ -946,6 +1015,41 @@ async function run() {
     );
     assert.equal(importLogs.length, 4, '1 upload + 3 notes should all record onImportLog');
     logStep('5d', 'Verified POST /v2/note (addBookmark, .url fallback, text-only .txt, WsEvent::ImportSuccess, cleanup)');
+
+    // 5e. Test GET /v2/items/:id/exif (real EXIF JPEG + non-EXIF PNG + 401/404)
+    const exifUnauth = await fetch(`${baseUrl}/v2/items/${fixture.item2Id}/exif`);
+    assert.equal(exifUnauth.status, 401);
+
+    const exifJpgRes = await fetch(`${baseUrl}/v2/items/${fixture.item2Id}/exif`, {
+      headers: { 'X-Auth-Token': authToken }
+    });
+    assert.equal(exifJpgRes.status, 200);
+    const exifJpg = await exifJpgRes.json();
+    assert.equal(exifJpg.ok, true);
+    assert.equal(exifJpg.has_exif, true);
+    assert.equal(exifJpg.exif.camera_make, 'SONY');
+    assert.equal(exifJpg.exif.camera_model, 'ILCE-7M4');
+    assert.equal(exifJpg.exif.lens_model, 'FE 35mm F1.4 GM');
+    assert.equal(exifJpg.exif.focal_length, '35mm');
+    assert.equal(exifJpg.exif.f_number, 'f/1.8');
+    assert.equal(exifJpg.exif.exposure_time, '1/250s');
+    assert.equal(exifJpg.exif.iso, 100);
+    assert.equal(exifJpg.exif.taken_at, '2026-12-01 14:30:00');
+    assert.equal(exifJpg.exif.software, 'EagleTest');
+
+    const exifPngRes = await fetch(`${baseUrl}/v2/items/${fixture.item1Id}/exif`, {
+      headers: { 'X-Auth-Token': authToken }
+    });
+    assert.equal(exifPngRes.status, 200, 'Non-EXIF PNG must return 200 cleanly');
+    const exifPng = await exifPngRes.json();
+    assert.equal(exifPng.ok, true);
+    assert.equal(exifPng.has_exif, false);
+
+    const exifMissing = await fetch(`${baseUrl}/v2/items/DOES_NOT_EXIST/exif`, {
+      headers: { 'X-Auth-Token': authToken }
+    });
+    assert.equal(exifMissing.status, 404);
+    logStep('5e', 'Verified GET /v2/items/:id/exif (JPEG with EXIF, PNG fallback has_exif=false, 401 & 404)');
 
     // 6. Test zombie prevention: close stdin and assert clean exit (code 0) within 3 seconds
     if (ws && ws.readyState === WebSocket.OPEN) {

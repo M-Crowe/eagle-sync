@@ -108,6 +108,16 @@ export const api = {
       ? invokeCmd('request_delete_originals', { uris })
       : Promise.resolve({ deleted: 0, cancelled: false, skipped: 0 }),
 
+  fetchItemExif: ({ deviceId, itemId }) =>
+    isTauriRuntime()
+      ? invokeCmd('fetch_item_exif', { deviceId, itemId })
+      : Promise.resolve({ ok: true, has_exif: false, exif: {} }),
+
+  openExternalUrl: (url) =>
+    isTauriRuntime()
+      ? invokeCmd('open_external_url', { url })
+      : Promise.resolve(false),
+
   uploadFiles: ({ deviceId, files, meta }) =>
     invokeCmd('upload_files', { deviceId, files, meta }),
 

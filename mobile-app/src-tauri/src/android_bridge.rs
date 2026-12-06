@@ -75,6 +75,19 @@ struct RequestDeleteOriginalsArgs {
 }
 
 #[cfg(target_os = "android")]
+#[derive(Serialize)]
+struct OpenExternalUrlArgs {
+    url: String,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OpenExternalUrlResponse {
+    opened: bool,
+}
+
+#[cfg(target_os = "android")]
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct PickFilesResponse {
@@ -352,6 +365,43 @@ pub async fn request_delete_originals<R: Runtime>(
     }
 }
 
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("Only http:// or https:// URLs can be opened externally".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Open an external `http://` or `https://` URL in the system browser.
+pub async fn open_external_url<R: Runtime>(
+    app: &AppHandle<R>,
+    url: String,
+) -> Result<bool, String> {
+    let validated = validate_external_url(&url)?;
+
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app.state::<ShareBridgeHandle<R>>();
+        let resp: OpenExternalUrlResponse = bridge
+            .0
+            .run_mobile_plugin_async("openExternalUrl", OpenExternalUrlArgs { url: validated })
+            .await
+            .map_err(|e| format!("Android openExternalUrl failed: {}", e))?;
+        return Ok(resp.opened);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, validated);
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +457,20 @@ mod tests {
         ]);
         assert_eq!(valid, vec!["content://media/external/images/media/1"]);
         assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn validate_external_url_allows_http_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_external_url("  https://eagle.cool/test ").unwrap(),
+            "https://eagle.cool/test"
+        );
+        assert_eq!(
+            validate_external_url("HTTP://192.168.1.2:8080/a").unwrap(),
+            "HTTP://192.168.1.2:8080/a"
+        );
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
     }
 }

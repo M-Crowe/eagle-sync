@@ -4,6 +4,7 @@
 -keep class com.eaglesync.mobile.ShareFilesArgs { *; }
 -keep class com.eaglesync.mobile.SaveToGalleryArgs { *; }
 -keep class com.eaglesync.mobile.RequestDeleteOriginalsArgs { *; }
+-keep class com.eaglesync.mobile.OpenExternalUrlArgs { *; }
 -keep class com.eaglesync.mobile.StagedFilePayload { *; }
 -keep class com.eaglesync.mobile.InboundSharePayload { *; }
 -keepclassmembers class * {

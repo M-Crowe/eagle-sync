@@ -18,6 +18,44 @@ function logStep(step, msg) {
   console.log(`[verify-phase2] [${step}] ${msg}`);
 }
 
+function buildMinimalJpegWithExif() {
+  const tiff = [];
+  const pushU16 = (v) => tiff.push(v & 0xff, (v >> 8) & 0xff);
+  const pushU32 = (v) => tiff.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff);
+  const pushBytes = (str) => {
+    for (let i = 0; i < str.length; i += 1) tiff.push(str.charCodeAt(i));
+    tiff.push(0);
+  };
+  const pushEntry = (tag, type, count, val) => {
+    pushU16(tag);
+    pushU16(type);
+    pushU32(count);
+    pushU32(val);
+  };
+  tiff.push(0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00);
+  const make = 'SONY', model = 'ILCE-7M4', software = 'EagleTest', dtOrig = '2026:12:01 14:30:00', lens = 'FE 35mm F1.4 GM';
+  const ifd0Off = 8, ifd0Size = 2 + 4 * 12 + 4;
+  const makeOff = ifd0Off + ifd0Size, modelOff = makeOff + make.length + 1, swOff = modelOff + model.length + 1, exifIfdOff = swOff + software.length + 1;
+  const exifIfdSize = 2 + 6 * 12 + 4;
+  const expOff = exifIfdOff + exifIfdSize, fnumOff = expOff + 8, dtOff = fnumOff + 8, focalOff = dtOff + dtOrig.length + 1, lensOff = focalOff + 8;
+  pushU16(4);
+  pushEntry(0x010f, 2, make.length + 1, makeOff);
+  pushEntry(0x0110, 2, model.length + 1, modelOff);
+  pushEntry(0x0131, 2, software.length + 1, swOff);
+  pushEntry(0x8769, 4, 1, exifIfdOff);
+  pushU32(0);
+  pushBytes(make); pushBytes(model); pushBytes(software);
+  pushU16(6);
+  pushEntry(0x829a, 5, 1, expOff); pushEntry(0x829d, 5, 1, fnumOff); pushEntry(0x8827, 3, 1, 100);
+  pushEntry(0x9003, 2, dtOrig.length + 1, dtOff); pushEntry(0x920a, 5, 1, focalOff); pushEntry(0xa434, 2, lens.length + 1, lensOff);
+  pushU32(0);
+  pushU32(1); pushU32(250); pushU32(18); pushU32(10); pushBytes(dtOrig); pushU32(35); pushU32(1); pushBytes(lens);
+  const app1 = Buffer.concat([Buffer.from('Exif\0\0', 'ascii'), Buffer.from(tiff)]);
+  const lenBuf = Buffer.alloc(2);
+  lenBuf.writeUInt16BE(app1.length + 2, 0);
+  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1]), lenBuf, app1, Buffer.from([0xff, 0xd9])]);
+}
+
 function createTempLibraryFixture(baseDir) {
   const libraryDir = path.join(baseDir, 'Test 相片.library');
   const imagesDir = path.join(libraryDir, 'images');
@@ -58,7 +96,7 @@ function createTempLibraryFixture(baseDir) {
   const item2Id = 'ITEM002';
   const item2Dir = path.join(imagesDir, `${item2Id}.info`);
   fs.mkdirSync(item2Dir, { recursive: true });
-  const item2FileBytes = Buffer.from('ITEM2_JPG_BYTES', 'utf8');
+  const item2FileBytes = buildMinimalJpegWithExif();
   fs.writeFileSync(path.join(item2Dir, '红色样本.jpg'), item2FileBytes);
   fs.writeFileSync(
     path.join(item2Dir, 'metadata.json'),
@@ -303,7 +341,7 @@ function verifyFrontendContracts() {
     registeredCmds.add(m[1]);
   }
 
-  assert.equal(invokedCmds.size, 18, `Expected 18 invoked commands in ipc.js, got ${invokedCmds.size}`);
+  assert.equal(invokedCmds.size, 20, `Expected 20 invoked commands in ipc.js, got ${invokedCmds.size}`);
   for (const cmd of invokedCmds) {
     assert.ok(registeredCmds.has(cmd), `Command '${cmd}' invoked in ipc.js missing from lib.rs generate_handler`);
     assert.ok(ipcDistContent.includes(`"${cmd}"`) || ipcDistContent.includes(`'${cmd}'`), `Command '${cmd}' missing from built dist/js/ipc.js`);

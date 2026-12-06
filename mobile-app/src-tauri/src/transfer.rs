@@ -3,8 +3,9 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use base64::Engine;
 use core_protocol::{
     BatchUpdateItemsRequest, CreateNoteRequest, CreateNoteResponse, DeviceInfo, DuplicateCandidate,
-    DuplicateCheckRequest, DuplicateCheckResponse, LibraryMeta, PagedItemsResponse,
-    UpdateItemRequest, UpdateItemResponse, UploadMeta, HEADER_AUTH_TOKEN, HEADER_UPLOAD_META,
+    DuplicateCheckRequest, DuplicateCheckResponse, ItemExifResponse, LibraryMeta,
+    PagedItemsResponse, UpdateItemRequest, UpdateItemResponse, UploadMeta, HEADER_AUTH_TOKEN,
+    HEADER_UPLOAD_META,
 };
 use futures_util::future::join_all;
 use futures_util::StreamExt;
@@ -321,6 +322,44 @@ pub async fn fetch_items(
     resp.json::<PagedItemsResponse>()
         .await
         .map_err(|e| format!("invalid /v2/items JSON: {}", e))
+}
+
+pub async fn fetch_item_exif(
+    client: &reqwest::Client,
+    device: &PairedDevice,
+    item_id: &str,
+) -> Result<ItemExifResponse, String> {
+    let clean_id = item_id.trim();
+    if clean_id.is_empty() {
+        return Err("item_id cannot be empty".to_string());
+    }
+    let url = format!(
+        "{}/v2/items/{}/exif",
+        base_url(&device.last_ip, device.port),
+        urlencoding::encode(clean_id)
+    );
+    let resp = client
+        .get(&url)
+        .header(HEADER_AUTH_TOKEN, device.token.trim())
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| format!("GET /v2/items/{}/exif failed: {}", clean_id, e))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Unauthorized: pairing token rejected".to_string());
+    }
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "GET /v2/items/{}/exif failed ({}): {}",
+            clean_id, status, text
+        ));
+    }
+    resp.json::<ItemExifResponse>()
+        .await
+        .map_err(|e| format!("invalid /v2/items/:id/exif JSON: {}", e))
 }
 
 pub async fn update_library_items(
@@ -1248,5 +1287,8 @@ mod tests {
 
         let dup_empty = check_duplicates(&client, &dev, vec![]).await.unwrap();
         assert!(dup_empty.matches.is_empty());
+
+        let exif_err = fetch_item_exif(&client, &dev, "   ").await.unwrap_err();
+        assert!(exif_err.contains("item_id"));
     }
 }

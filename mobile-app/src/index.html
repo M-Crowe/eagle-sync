@@ -7,6 +7,66 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <!-- First-Run Onboarding View -->
+  <div id="onboardingView" class="onboarding-view" hidden>
+    <div class="onboarding-inner">
+      <div class="onboarding-brand">
+        <div class="onboarding-logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <rect width="32" height="32" rx="9" fill="#1E1E22" stroke="rgba(255,255,255,0.12)"/>
+            <path d="M9 17.5l5.2-6.5h7.8l-5.2 6.5H9z" fill="#3B82F6"/>
+            <path d="M10 21l4.5-5.5h8.5L18.5 21H10z" fill="#F4F4F5" fill-opacity="0.9"/>
+          </svg>
+        </div>
+        <h1 class="onboarding-title">连接你的电脑端 Eagle</h1>
+        <p class="onboarding-sub">同一局域网极速互传 · 手机反向整理图库</p>
+      </div>
+
+      <div id="onboardingInboundHint" class="onboarding-inbound-hint" hidden>
+        已收到待发送内容，配对后即可直接上传到 Eagle
+      </div>
+
+      <button id="onboardingQrBtn" class="primary-send-btn onboarding-qr-btn" type="button">扫码配对</button>
+
+      <div id="onboardingQrBox" class="qr-scanner-box" hidden>
+        <div class="qr-video-frame">
+          <video id="obQrVideo" class="qr-video" playsinline muted autoplay></video>
+          <div class="qr-reticle"></div>
+        </div>
+        <canvas id="obQrCanvas" hidden></canvas>
+        <div class="qr-status-row">
+          <span id="obQrStatusText" class="muted-text">请对准电脑端 Eagle Sync 二维码</span>
+          <button id="obQrStopBtn" class="mini-ghost-btn" type="button">停止</button>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">局域网发现的电脑</span>
+          <button id="onboardingRefreshBtn" class="mini-ghost-btn" type="button">刷新</button>
+        </div>
+        <div id="onboardingDiscoveredList" class="device-list"></div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">手动输入 IP 与配对码</span>
+        </div>
+        <div class="manual-grid">
+          <input id="obIpInput" class="field-input mono" type="text" placeholder="局域网 IP (如 192.168.1.10)" autocomplete="off" />
+          <input id="obPortInput" class="field-input mono port-input" type="number" value="3456" placeholder="端口" />
+        </div>
+        <div class="manual-token-row">
+          <input id="obTokenInput" class="field-input mono token-input" type="text" maxlength="12" placeholder="6 位配对码" autocapitalize="characters" autocomplete="off" />
+          <button id="obPairBtn" class="primary-small-btn" type="button">配对连接</button>
+        </div>
+        <p id="obPairError" class="error-text" hidden></p>
+      </div>
+
+      <button id="onboardingSkipBtn" class="onboarding-skip-btn" type="button">先离线试用</button>
+    </div>
+  </div>
+
   <div id="app" class="app-shell">
     <!-- Top Minimal Navigation -->
     <header class="top-nav">
@@ -75,7 +135,9 @@
         <!-- Row 1: Sticky Quick Pills -->
         <div class="sticky-pills-row">
           <button id="sendFolderPill" class="quick-pill" type="button">
-            <span class="pill-emoji">📁</span>
+            <svg class="folder-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2 4.2A1.2 1.2 0 013.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0114 5.6v6.2a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8V4.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+            </svg>
             <span id="sendFolderLabel" class="pill-label">文件夹</span>
           </button>
           <button id="sendTagPill" class="quick-pill" type="button">
@@ -96,6 +158,9 @@
               <button id="starClearBtn" class="star-clear-btn" type="button">清除</button>
             </div>
           </div>
+          <button id="quickDeleteTogglePill" class="quick-pill" type="button" aria-pressed="false">
+            <span id="quickDeleteToggleLabel" class="pill-label">删原图: 关</span>
+          </button>
         </div>
 
         <!-- Row 2: Note / Link toggles + Primary Send -->
@@ -138,7 +203,12 @@
         </div>
 
         <div class="lib-filter-row">
-          <button id="libFolderFilterPill" class="filter-pill" type="button">📁 <span id="libFolderFilterLabel">文件夹</span></button>
+          <button id="libFolderFilterPill" class="filter-pill" type="button">
+            <svg class="folder-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2 4.2A1.2 1.2 0 013.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0114 5.6v6.2a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8V4.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+            </svg>
+            <span id="libFolderFilterLabel">文件夹</span>
+          </button>
           <button id="libTagFilterPill" class="filter-pill" type="button"># <span id="libTagFilterLabel">标签</span></button>
           <button id="libStarFilterPill" class="filter-pill" type="button">★ <span id="libStarFilterLabel">星级</span></button>
           <button id="libExtFilterPill" class="filter-pill" type="button"><span id="libExtFilterLabel">格式</span></button>
@@ -306,6 +376,7 @@
     </div>
     <div id="previewMediaWrap" class="preview-media-wrap"></div>
     <div id="previewMetaPanel" class="preview-meta-panel">
+      <div id="previewExifRow" class="preview-exif-row mono" hidden></div>
       <div id="previewPalettesRow" class="preview-palettes-row" hidden></div>
       <div id="previewAnnotation" class="preview-annotation" hidden></div>
       <button id="previewUrlBtn" class="preview-url-btn mono" type="button" hidden></button>
@@ -401,7 +472,7 @@
 
       <div class="item-meta-section">
         <div class="section-head">
-          <span class="section-label">📁 文件夹</span>
+          <span class="section-label folder-label-row"><svg class="folder-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 013.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0114 5.6v6.2a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8V4.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg> 文件夹</span>
           <button id="itemMetaPickFolderBtn" class="accent-chip-btn" type="button">+ 选择文件夹</button>
         </div>
         <div id="itemMetaFolderChips" class="item-chip-list"></div>

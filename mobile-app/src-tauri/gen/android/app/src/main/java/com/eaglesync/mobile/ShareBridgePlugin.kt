@@ -2,6 +2,7 @@ package com.eaglesync.mobile
 
 import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ContentUris
 import android.content.ContentValues
@@ -15,6 +16,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -56,6 +58,11 @@ class SaveToGalleryArgs {
 @InvokeArg
 class RequestDeleteOriginalsArgs {
   var uris: List<String> = emptyList()
+}
+
+@InvokeArg
+class OpenExternalUrlArgs {
+  var url: String = ""
 }
 
 data class StagedFilePayload(
@@ -101,6 +108,31 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
       } else {
         invoke.resolveObject(merged)
+      }
+    }
+  }
+
+  @Command
+  fun openExternalUrl(invoke: Invoke) {
+    val args = invoke.parseArgs(OpenExternalUrlArgs::class.java)
+    val trimmed = args.url.trim()
+    val lower = trimmed.lowercase()
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+      invoke.reject("Invalid external URL scheme")
+      return
+    }
+
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+      addCategory(Intent.CATEGORY_BROWSABLE)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    activity.runOnUiThread {
+      try {
+        activity.startActivity(intent)
+        invoke.resolveObject(mapOf("opened" to true))
+      } catch (e: Exception) {
+        invoke.reject("Failed to open external URL: ${e.message}")
       }
     }
   }
@@ -372,7 +404,7 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
       }
       resolver.update(uri, doneValues, null, null)
       true
-    } catch (e: Exception) {
+    } catch (_: Exception) {
       runCatching { resolver.delete(uri, null, null) }
       false
     }
@@ -412,26 +444,52 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
 
     val appCtx = activity.applicationContext
     ioExecutor.execute {
-      val validUris = mutableListOf<Uri>()
+      val candidateUris = mutableListOf<Uri>()
       var skipped = 0
 
       for (raw in args.uris) {
         val parsed = runCatching { Uri.parse(raw) }.getOrNull()
-        val mediaUri = parsed?.let { resolveMediaStoreUri(appCtx, it) }
-        if (mediaUri != null && mediaStoreEntryExists(appCtx, mediaUri)) {
-          validUris.add(mediaUri)
+        val mediaUri = parsed?.let { resolveMediaStoreUri(appCtx, it, null, 0L, null) }
+        if (mediaUri != null) {
+          candidateUris.add(mediaUri)
         } else {
           skipped++
         }
       }
 
-      if (validUris.isEmpty()) {
+      if (candidateUris.isEmpty()) {
+        Log.d(TAG, "requestDeleteOriginals: no resolvable MediaStore URIs (skipped=$skipped)")
         invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to false, "skipped" to skipped))
         return@execute
       }
 
+      // Note: Do not pre-gate candidateUris with contentResolver.query(), because on Android 13-16
+      // without READ_MEDIA_IMAGES, query() returns 0 rows even for valid MediaStore URIs where
+      // MediaStore.createDeleteRequest() succeeds directly.
+      var validUris = candidateUris
+      var pendingIntent: PendingIntent? = try {
+        MediaStore.createDeleteRequest(appCtx.contentResolver, validUris)
+      } catch (e: Exception) {
+        Log.w(TAG, "Batch createDeleteRequest failed (${e.message}), filtering per URI")
+        val filtered = mutableListOf<Uri>()
+        for (u in candidateUris) {
+          val ok = runCatching { MediaStore.createDeleteRequest(appCtx.contentResolver, listOf(u)) }.isSuccess
+          if (ok) filtered.add(u) else skipped++
+        }
+        validUris = filtered
+        if (validUris.isNotEmpty()) {
+          runCatching { MediaStore.createDeleteRequest(appCtx.contentResolver, validUris) }.getOrNull()
+        } else {
+          null
+        }
+      }
+
+      if (pendingIntent == null || validUris.isEmpty()) {
+        invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to false, "skipped" to args.uris.size))
+        return@execute
+      }
+
       try {
-        val pendingIntent = MediaStore.createDeleteRequest(appCtx.contentResolver, validUris)
         val request = IntentSenderRequest.Builder(pendingIntent.intentSender).build()
         pendingDeleteCounts[invoke.id] = Pair(validUris.size, skipped)
         activity.runOnUiThread {
@@ -443,6 +501,7 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
           }
         }
       } catch (e: Exception) {
+        Log.w(TAG, "requestDeleteOriginals failed: ${e.message}")
         invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to false, "skipped" to args.uris.size))
       }
     }
@@ -451,7 +510,9 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
   @ActivityCallback
   fun onDeleteOriginalsResult(invoke: Invoke, result: ActivityResult) {
     val (requestedCount, skipped) = pendingDeleteCounts.remove(invoke.id) ?: Pair(0, 0)
-    if (result.resultCode == Activity.RESULT_OK) {
+    val approved = result.resultCode == Activity.RESULT_OK
+    Log.d(TAG, "onDeleteOriginalsResult: resultCode=${result.resultCode}, requested=$requestedCount, skipped=$skipped")
+    if (approved) {
       invoke.resolveObject(mapOf("deleted" to requestedCount, "cancelled" to false, "skipped" to skipped))
     } else {
       invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to true, "skipped" to skipped))
@@ -459,6 +520,7 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   companion object {
+    private const val TAG = "ShareBridgePlugin"
     private val queueLock = Any()
     private val cleanupLock = Any()
     private val pendingQueue = mutableListOf<InboundSharePayload>()
@@ -618,9 +680,16 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
       }
     }
 
-    private fun resolveMediaStoreUri(context: Context, uri: Uri): Uri? {
+    private fun resolveMediaStoreUri(
+      context: Context,
+      uri: Uri,
+      displayName: String?,
+      sizeBytes: Long,
+      mimeHint: String?
+    ): Uri? {
       if (uri.scheme != "content") return null
 
+      // 1. Direct MediaStore URI (not a Photo Picker projection URI)
       if (uri.authority == MediaStore.AUTHORITY) {
         val segments = uri.pathSegments
         val isPickerUri = segments.any { it == "picker" || it == "picker_get_content" }
@@ -631,6 +700,7 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
 
+      // 2. Android 10+ MediaStore.getMediaUri (maps media.documents / picker / downloads URIs when supported)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val resolved = runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
         if (resolved != null && resolved.authority == MediaStore.AUTHORITY) {
@@ -643,37 +713,132 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
 
+      // 3. DocumentsContract (com.android.providers.media.documents -> image:ID / video:ID)
       if (DocumentsContract.isDocumentUri(context, uri) &&
         uri.authority == "com.android.providers.media.documents"
       ) {
-        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
-        val parts = docId.split(":", limit = 2)
-        if (parts.size == 2) {
-          val idNum = parts[1].toLongOrNull() ?: return null
-          val base = when (parts[0]) {
-            "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            else -> null
-          }
-          if (base != null) {
-            return ContentUris.withAppendedId(base, idNum)
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        if (docId != null) {
+          val parts = docId.split(":", limit = 2)
+          if (parts.size == 2) {
+            val idNum = parts[1].toLongOrNull()
+            if (idNum != null) {
+              val base = when (parts[0]) {
+                "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                else -> null
+              }
+              if (base != null) {
+                return ContentUris.withAppendedId(base, idNum)
+              }
+            }
           }
         }
+      }
+
+      // 4. OEM / Xiaomi HyperOS / FileProvider / Photo Picker fallback:
+      //    Try _data column or decoded /storage/... path, else unique (DISPLAY_NAME + SIZE) match.
+      val collections = when {
+        mimeHint?.startsWith("video/") == true -> listOf(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        mimeHint?.startsWith("image/") == true -> listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        else -> listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+      }
+
+      val storagePath = extractStoragePath(context, uri)
+      if (storagePath != null) {
+        findUniqueMediaStoreByData(context, collections, storagePath)?.let { return it }
+      }
+
+      if (!displayName.isNullOrBlank() && sizeBytes > 0L) {
+        findUniqueMediaStoreByNameAndSize(context, collections, displayName, sizeBytes)?.let { return it }
       }
 
       return null
     }
 
-    private fun mediaStoreEntryExists(context: Context, mediaUri: Uri): Boolean {
-      return runCatching {
+    @Suppress("DEPRECATION")
+    private fun extractStoragePath(context: Context, uri: Uri): String? {
+      val fromColumn = runCatching {
         context.contentResolver.query(
-          mediaUri,
-          arrayOf(MediaStore.MediaColumns._ID),
+          uri,
+          arrayOf(MediaStore.MediaColumns.DATA),
           null,
           null,
           null
-        )?.use { it.moveToFirst() } ?: false
-      }.getOrDefault(false)
+        )?.use { cursor ->
+          if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+            if (idx >= 0) cursor.getString(idx) else null
+          } else {
+            null
+          }
+        }
+      }.getOrNull()
+
+      if (!fromColumn.isNullOrBlank() && fromColumn.startsWith("/storage/")) {
+        return fromColumn
+      }
+
+      val decodedPath = runCatching { Uri.decode(uri.path ?: "") }.getOrNull() ?: return null
+      val storageIdx = decodedPath.indexOf("/storage/")
+      if (storageIdx >= 0) {
+        return decodedPath.substring(storageIdx)
+      }
+      return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun findUniqueMediaStoreByData(
+      context: Context,
+      collections: List<Uri>,
+      storagePath: String
+    ): Uri? {
+      val matches = mutableListOf<Uri>()
+      for (collection in collections) {
+        runCatching {
+          context.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.DATA} = ?",
+            arrayOf(storagePath),
+            null
+          )?.use { cursor ->
+            if (cursor.count > 1) return null
+            if (cursor.count == 1 && cursor.moveToFirst()) {
+              val id = cursor.getLong(0)
+              matches.add(ContentUris.withAppendedId(collection, id))
+            }
+          }
+        }
+      }
+      return if (matches.size == 1) matches[0] else null
+    }
+
+    private fun findUniqueMediaStoreByNameAndSize(
+      context: Context,
+      collections: List<Uri>,
+      displayName: String,
+      sizeBytes: Long
+    ): Uri? {
+      val matches = mutableListOf<Uri>()
+      for (collection in collections) {
+        runCatching {
+          context.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.SIZE} = ?",
+            arrayOf(displayName, sizeBytes.toString()),
+            null
+          )?.use { cursor ->
+            if (cursor.count > 1) return null
+            if (cursor.count == 1 && cursor.moveToFirst()) {
+              val id = cursor.getLong(0)
+              matches.add(ContentUris.withAppendedId(collection, id))
+            }
+          }
+        }
+      }
+      return if (matches.size == 1) matches[0] else null
     }
 
     @Suppress("DEPRECATION")
@@ -739,14 +904,15 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
             }
           } ?: continue
 
-          val resolvedSourceUri = resolveMediaStoreUri(context, uri)?.toString()
+          val finalSize = if (bytesWritten > 0L) bytesWritten else reportedSize
+          val resolvedSourceUri = resolveMediaStoreUri(context, uri, displayName, finalSize, mime)?.toString()
 
           result.add(
             StagedFilePayload(
               path = targetFile.absolutePath,
               name = finalName,
               mime = mime,
-              size = if (bytesWritten > 0L) bytesWritten else reportedSize,
+              size = finalSize,
               source_uri = resolvedSourceUri
             )
           )

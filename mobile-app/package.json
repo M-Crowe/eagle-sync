@@ -1,6 +1,6 @@
 {
   "name": "eagle-sync-mobile",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "Eagle Sync v2 ultra-lightweight mobile UI for Tauri 2.0 Mobile",

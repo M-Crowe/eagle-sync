@@ -13,9 +13,9 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use base64::Engine;
 use core_protocol::{
     BatchUpdateItemsRequest, CreateNoteRequest, CreateNoteResponse, DeviceInfo,
-    DuplicateCheckRequest, DuplicateCheckResponse, InternalUpdateItemRequest, LibraryMeta,
-    UpdateItemRequest, UpdateItemResponse, UploadMeta, WsEvent, HEADER_AUTH_TOKEN,
-    HEADER_BRIDGE_TOKEN, HEADER_UPLOAD_META, PROTOCOL_VERSION,
+    DuplicateCheckRequest, DuplicateCheckResponse, InternalUpdateItemRequest, ItemExifInfo,
+    ItemExifResponse, LibraryMeta, UpdateItemRequest, UpdateItemResponse, UploadMeta, WsEvent,
+    HEADER_AUTH_TOKEN, HEADER_BRIDGE_TOKEN, HEADER_UPLOAD_META, PROTOCOL_VERSION,
 };
 use futures_util::TryStreamExt;
 use serde::Deserialize;
@@ -52,6 +52,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v2/items/batch-update", post(v2_items_batch_update))
         .route("/v2/items/check-duplicates", post(v2_items_check_duplicates))
         .route("/v2/items/:id", patch(v2_item_patch))
+        .route("/v2/items/:id/exif", get(v2_item_exif))
         .route("/v2/items/:id/thumb", get(v2_item_thumb))
         .route("/v2/items/:id/file", get(v2_item_file))
         .route("/v2/note", post(v2_note))
@@ -804,6 +805,179 @@ async fn v2_item_file(
     }
 }
 
+async fn v2_item_exif(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_valid_item_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid item id" })),
+        )
+            .into_response();
+    }
+
+    let resolved = {
+        let idx = state.index.read().await;
+        idx.resolve_file_path(&id)
+    };
+
+    let Some(path) = resolved else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Item file not found" })),
+        )
+            .into_response();
+    };
+
+    let resp = tokio::task::spawn_blocking(move || extract_exif_from_path(&path))
+        .await
+        .unwrap_or_else(|_| ItemExifResponse {
+            ok: true,
+            has_exif: false,
+            exif: ItemExifInfo::default(),
+        });
+
+    Json(resp).into_response()
+}
+
+fn extract_exif_from_path(path: &std::path::Path) -> ItemExifResponse {
+    let Ok(file) = std::fs::File::open(path) else {
+        return ItemExifResponse {
+            ok: true,
+            has_exif: false,
+            exif: ItemExifInfo::default(),
+        };
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
+        return ItemExifResponse {
+            ok: true,
+            has_exif: false,
+            exif: ItemExifInfo::default(),
+        };
+    };
+
+    let camera_make = read_exif_ascii(&exif_data, exif::Tag::Make);
+    let camera_model = read_exif_ascii(&exif_data, exif::Tag::Model);
+    let lens_model = read_exif_ascii(&exif_data, exif::Tag::LensModel);
+    let focal_length = read_exif_rational(&exif_data, exif::Tag::FocalLength).map(|r| {
+        let val = r.to_f64();
+        if val.fract().abs() < 0.05 || (1.0 - val.fract()).abs() < 0.05 {
+            format!("{}mm", val.round() as u32)
+        } else {
+            format!("{:.1}mm", val)
+        }
+    });
+    let f_number = read_exif_rational(&exif_data, exif::Tag::FNumber).map(|r| {
+        let val = r.to_f64();
+        if (val - val.round()).abs() < 0.01 {
+            format!("f/{}", val.round() as u32)
+        } else {
+            format!("f/{:.1}", val)
+        }
+    });
+    let exposure_time = read_exif_rational(&exif_data, exif::Tag::ExposureTime).and_then(|r| {
+        if r.denom == 0 || r.num == 0 {
+            return None;
+        }
+        let secs = r.to_f64();
+        if secs < 1.0 {
+            if r.num == 1 {
+                Some(format!("1/{}s", r.denom))
+            } else {
+                let inv = (r.denom as f64 / r.num as f64).round().max(1.0) as u64;
+                Some(format!("1/{}s", inv))
+            }
+        } else if (secs - secs.round()).abs() < 0.05 {
+            Some(format!("{}s", secs.round() as u64))
+        } else {
+            Some(format!("{:.1}s", secs))
+        }
+    });
+    let iso = exif_data
+        .get_field(exif::Tag::PhotographicSensitivity, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0));
+    let taken_at = read_exif_ascii(&exif_data, exif::Tag::DateTimeOriginal)
+        .map(format_exif_datetime);
+    let software = read_exif_ascii(&exif_data, exif::Tag::Software);
+
+    let has_exif = camera_make.is_some()
+        || camera_model.is_some()
+        || lens_model.is_some()
+        || focal_length.is_some()
+        || f_number.is_some()
+        || exposure_time.is_some()
+        || iso.is_some()
+        || taken_at.is_some()
+        || software.is_some();
+
+    ItemExifResponse {
+        ok: true,
+        has_exif,
+        exif: ItemExifInfo {
+            camera_make,
+            camera_model,
+            lens_model,
+            focal_length,
+            f_number,
+            exposure_time,
+            iso,
+            taken_at,
+            software,
+        },
+    }
+}
+
+fn read_exif_ascii(exif_data: &exif::Exif, tag: exif::Tag) -> Option<String> {
+    let field = exif_data.get_field(tag, exif::In::PRIMARY)?;
+    match &field.value {
+        exif::Value::Ascii(parts) => {
+            let joined = parts
+                .iter()
+                .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+                .map(|s| s.trim_matches('\0').trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => {
+            let s = field
+                .display_value()
+                .to_string()
+                .trim()
+                .trim_matches('"')
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+    }
+}
+
+fn read_exif_rational(exif_data: &exif::Exif, tag: exif::Tag) -> Option<exif::Rational> {
+    let field = exif_data.get_field(tag, exif::In::PRIMARY)?;
+    match &field.value {
+        exif::Value::Rational(vals) => vals.first().copied().filter(|r| r.denom != 0),
+        _ => None,
+    }
+}
+
+fn format_exif_datetime(raw: String) -> String {
+    if let Some((date_part, rest)) = raw.split_once(' ') {
+        return format!("{} {}", date_part.replacen(':', "-", 2), rest);
+    }
+    raw.replacen(':', "-", 2)
+}
+
 async fn v2_ws(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
 }
@@ -891,5 +1065,117 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<AppState>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_jpeg_with_exif() -> Vec<u8> {
+        let mut tiff = Vec::new();
+        // TIFF header: little-endian ('II'), 42, IFD0 offset = 8
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        let make = b"SONY\0";
+        let model = b"ILCE-7M4\0";
+        let software = b"EagleTest\0";
+        let dt_orig = b"2026:12:01 14:30:00\0";
+        let lens = b"FE 35mm F1.4 GM\0";
+
+        let ifd0_offset = 8usize;
+        let ifd0_size = 2 + 4 * 12 + 4;
+        let make_off = (ifd0_offset + ifd0_size) as u32;
+        let model_off = make_off + make.len() as u32;
+        let sw_off = model_off + model.len() as u32;
+        let exif_ifd_off = sw_off + software.len() as u32;
+
+        let exif_ifd_size = 2 + 6 * 12 + 4;
+        let exp_off = exif_ifd_off + exif_ifd_size as u32;
+        let fnum_off = exp_off + 8;
+        let dt_off = fnum_off + 8;
+        let focal_off = dt_off + dt_orig.len() as u32;
+        let lens_off = focal_off + 8;
+
+        let push_entry = |buf: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+
+        // IFD0
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        push_entry(&mut tiff, 0x010F, 2, make.len() as u32, make_off);
+        push_entry(&mut tiff, 0x0110, 2, model.len() as u32, model_off);
+        push_entry(&mut tiff, 0x0131, 2, software.len() as u32, sw_off);
+        push_entry(&mut tiff, 0x8769, 4, 1, exif_ifd_off);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        tiff.extend_from_slice(make);
+        tiff.extend_from_slice(model);
+        tiff.extend_from_slice(software);
+
+        // ExifIFD
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        push_entry(&mut tiff, 0x829A, 5, 1, exp_off);
+        push_entry(&mut tiff, 0x829D, 5, 1, fnum_off);
+        push_entry(&mut tiff, 0x8827, 3, 1, 100);
+        push_entry(&mut tiff, 0x9003, 2, dt_orig.len() as u32, dt_off);
+        push_entry(&mut tiff, 0x920A, 5, 1, focal_off);
+        push_entry(&mut tiff, 0xA434, 2, lens.len() as u32, lens_off);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        // Rationals & strings
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&250u32.to_le_bytes());
+        tiff.extend_from_slice(&18u32.to_le_bytes());
+        tiff.extend_from_slice(&10u32.to_le_bytes());
+        tiff.extend_from_slice(dt_orig);
+        tiff.extend_from_slice(&35u32.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(lens);
+
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&app1);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn exif_extraction_handles_jpeg_and_non_exif_png() {
+        let tmp = std::env::temp_dir().join(format!("eaglesync-exif-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let jpg_path = tmp.join("photo.jpg");
+        std::fs::write(&jpg_path, build_test_jpeg_with_exif()).unwrap();
+        let res = extract_exif_from_path(&jpg_path);
+        assert!(res.ok);
+        assert!(res.has_exif);
+        assert_eq!(res.exif.camera_make.as_deref(), Some("SONY"));
+        assert_eq!(res.exif.camera_model.as_deref(), Some("ILCE-7M4"));
+        assert_eq!(res.exif.lens_model.as_deref(), Some("FE 35mm F1.4 GM"));
+        assert_eq!(res.exif.focal_length.as_deref(), Some("35mm"));
+        assert_eq!(res.exif.f_number.as_deref(), Some("f/1.8"));
+        assert_eq!(res.exif.exposure_time.as_deref(), Some("1/250s"));
+        assert_eq!(res.exif.iso, Some(100));
+        assert_eq!(res.exif.taken_at.as_deref(), Some("2026-12-01 14:30:00"));
+        assert_eq!(res.exif.software.as_deref(), Some("EagleTest"));
+
+        let png_path = tmp.join("plain.png");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nPLAIN").unwrap();
+        let png_res = extract_exif_from_path(&png_path);
+        assert!(png_res.ok);
+        assert!(!png_res.has_exif);
+        assert_eq!(png_res.exif, ItemExifInfo::default());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -51,6 +51,8 @@ const els = {
   sendTagLabel: $('sendTagLabel'),
   sendStarPill: $('sendStarPill'),
   sendStarLabel: $('sendStarLabel'),
+  quickDeleteTogglePill: $('quickDeleteTogglePill'),
+  quickDeleteToggleLabel: $('quickDeleteToggleLabel'),
   starPopover: $('starPopover'),
   starClearBtn: $('starClearBtn'),
   toggleAnnotationBtn: $('toggleAnnotationBtn'),
@@ -129,6 +131,7 @@ const els = {
   previewName: $('previewName'),
   previewMetaSub: $('previewMetaSub'),
   previewMediaWrap: $('previewMediaWrap'),
+  previewExifRow: $('previewExifRow'),
   previewPalettesRow: $('previewPalettesRow'),
   previewAnnotation: $('previewAnnotation'),
   previewUrlBtn: $('previewUrlBtn'),
@@ -136,6 +139,22 @@ const els = {
   previewEditBtn: $('previewEditBtn'),
   previewSaveBtn: $('previewSaveBtn'),
   previewShareBtn: $('previewShareBtn'),
+  onboardingView: $('onboardingView'),
+  onboardingInboundHint: $('onboardingInboundHint'),
+  onboardingQrBtn: $('onboardingQrBtn'),
+  onboardingQrBox: $('onboardingQrBox'),
+  obQrVideo: $('obQrVideo'),
+  obQrCanvas: $('obQrCanvas'),
+  obQrStatusText: $('obQrStatusText'),
+  obQrStopBtn: $('obQrStopBtn'),
+  onboardingRefreshBtn: $('onboardingRefreshBtn'),
+  onboardingDiscoveredList: $('onboardingDiscoveredList'),
+  obIpInput: $('obIpInput'),
+  obPortInput: $('obPortInput'),
+  obTokenInput: $('obTokenInput'),
+  obPairBtn: $('obPairBtn'),
+  obPairError: $('obPairError'),
+  onboardingSkipBtn: $('onboardingSkipBtn'),
   libFilterSheet: $('libFilterSheet'),
   libFilterSheetTitle: $('libFilterSheetTitle'),
   closeLibFilterSheetBtn: $('closeLibFilterSheetBtn'),
@@ -173,8 +192,48 @@ let toastTimer = null;
 let searchTimer = null;
 let libObserver = null;
 let qrScanner = null;
+let obQrScanner = null;
 let queueIdSeq = 0;
 let lastRootBackAt = 0;
+
+function createFolderSvgEl(iconColor = '') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'folder-svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  if (iconColor && /^#[0-9a-fA-F]{3,8}$/.test(iconColor.trim())) {
+    svg.style.color = iconColor.trim();
+  }
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p.setAttribute(
+    'd',
+    'M2 4.2A1.2 1.2 0 013.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0114 5.6v6.2a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8V4.2z'
+  );
+  p.setAttribute('stroke', 'currentColor');
+  p.setAttribute('stroke-width', '1.35');
+  p.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(p);
+  return svg;
+}
+
+function syncAskDeleteOriginalsUi() {
+  const on = Boolean(state.askDeleteOriginals);
+  els.askDeleteOriginalsToggle.checked = on;
+  els.quickDeleteTogglePill.classList.toggle('is-active', on);
+  els.quickDeleteTogglePill.setAttribute('aria-pressed', String(on));
+  els.quickDeleteToggleLabel.textContent = on ? '删原图: 开' : '删原图: 关';
+}
+
+function updateOnboardingVisibility() {
+  const shouldShow = !state.onboardingDismissed && state.pairedDevices.length === 0 && !state.connected;
+  els.onboardingView.hidden = !shouldShow;
+  if (shouldShow) {
+    els.onboardingInboundHint.hidden = !(state.queue.length > 0 || hasNoteOrBookmarkDraft());
+  } else {
+    stopOnboardingQr();
+  }
+}
 
 function attachLongPress(el, { onTap, onLongPress }) {
   let timer = null;
@@ -580,7 +639,7 @@ function appendQueueDecorations(tile, item, ext) {
     if (item.customMeta.folders?.length > 0) {
       const f = document.createElement('span');
       f.className = 'mini-meta-pill';
-      f.textContent = `📁${item.customMeta.folders.length}`;
+      f.append(createFolderSvgEl(), document.createTextNode(String(item.customMeta.folders.length)));
       badges.appendChild(f);
     }
     if (badges.children.length === 0) {
@@ -866,8 +925,10 @@ async function handleSend() {
   state.pendingDeleteBatch = state.askDeleteOriginals
     ? {
         trackedIds: new Set(targets.map((t) => t.id)),
+        queuedOkIds: new Set(),
         uris: new Map(targets.filter((t) => t.sourceUri).map((t) => [t.id, t.sourceUri])),
-        hadNonMediaStore: targets.some((t) => !t.sourceUri)
+        hadNonMediaStore: targets.some((t) => !t.sourceUri),
+        fallbackTimer: null
       }
     : null;
 
@@ -899,6 +960,7 @@ async function handleSend() {
           if (!matched) continue;
           if (r.task_id) matched.taskId = r.task_id;
           if (r.ok) {
+            state.pendingDeleteBatch?.queuedOkIds.add(matched.id);
             if (matched.status !== 'done') {
               matched.status = 'queued';
               matched.progress = 1;
@@ -906,6 +968,7 @@ async function handleSend() {
           } else {
             matched.status = 'error';
             matched.error = r.error || '上传失败';
+            settlePendingDeleteBatchItem(matched.id, false);
           }
         }
         renderQueue();
@@ -924,7 +987,19 @@ async function handleSend() {
       item.progress = 1;
       item.status = 'queued';
       if (res?.task_id) item.taskId = res.task_id;
+      state.pendingDeleteBatch?.queuedOkIds.add(item.id);
       renderQueue();
+    }
+
+    // 5s fallback in case WsEvent::ImportSuccess is missed after 202 queued
+    if (state.pendingDeleteBatch && state.pendingDeleteBatch.trackedIds.size > 0) {
+      const batchRef = state.pendingDeleteBatch;
+      batchRef.fallbackTimer = window.setTimeout(() => {
+        if (state.pendingDeleteBatch !== batchRef) return;
+        for (const qid of [...batchRef.trackedIds]) {
+          settlePendingDeleteBatchItem(qid, batchRef.queuedOkIds.has(qid));
+        }
+      }, 5000);
     }
   } catch (err) {
     for (const item of targets) {
@@ -1501,7 +1576,10 @@ function renderItemMetaSheet() {
       const chip = document.createElement('button');
       chip.className = 'item-chip';
       chip.type = 'button';
-      chip.textContent = `📁 ${state.folderMap.get(fid) || fid} ×`;
+      chip.appendChild(createFolderSvgEl(state.folderColorMap.get(fid) || ''));
+      const txt = document.createElement('span');
+      txt.textContent = `${state.folderMap.get(fid) || fid} ×`;
+      chip.appendChild(txt);
       chip.addEventListener('click', () => {
         if (isLib) {
           state.libEditDraft.folders = state.libEditDraft.folders.filter((f) => f !== fid);
@@ -1662,52 +1740,70 @@ function renderDeviceLists() {
     }
   }
 
-  // mDNS Discovered
-  els.discoveredList.innerHTML = '';
+  // mDNS Discovered (Drawer + Onboarding)
+  renderDiscoveredListInto(els.discoveredList, false);
+  renderDiscoveredListInto(els.onboardingDiscoveredList, true);
+}
+
+function renderDiscoveredListInto(container, isOnboarding) {
+  if (!container) return;
+  container.innerHTML = '';
   if (state.discoveredDevices.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'muted-text';
-    empty.textContent = '暂未发现局域网设备，可点击“刷新扫描”或手动配对';
-    els.discoveredList.appendChild(empty);
-  } else {
-    for (const dev of state.discoveredDevices) {
-      const row = document.createElement('button');
-      row.className = 'device-row';
-      row.type = 'button';
-      const main = document.createElement('div');
-      main.className = 'device-row-main';
-      const title = document.createElement('div');
-      title.className = 'device-row-title';
-      title.textContent = `${dev.device_name || 'Eagle Sync'} · ${dev.library_name || '资源库'}`;
-      const sub = document.createElement('div');
-      sub.className = 'device-row-sub mono';
-      sub.textContent = `${dev.ip}:${dev.port}`;
-      main.append(title, sub);
+    empty.textContent = isOnboarding
+      ? '正在自动扫描局域网电脑，请确保桌面端 Eagle Sync 已开启...'
+      : '暂未发现局域网设备，可点击“刷新扫描”或手动配对';
+    container.appendChild(empty);
+    return;
+  }
 
-      const pairedMatch = state.pairedDevices.find((p) => p.device_id && p.device_id === dev.device_id);
-      const actionSpan = document.createElement('span');
-      actionSpan.className = 'accent-chip-btn';
-      actionSpan.textContent = pairedMatch ? '重连' : '填入';
+  for (const dev of state.discoveredDevices) {
+    const row = document.createElement('button');
+    row.className = 'device-row';
+    row.type = 'button';
+    const main = document.createElement('div');
+    main.className = 'device-row-main';
+    const title = document.createElement('div');
+    title.className = 'device-row-title';
+    title.textContent = `${dev.device_name || 'Eagle Sync'} · ${dev.library_name || '资源库'}`;
+    const sub = document.createElement('div');
+    sub.className = 'device-row-sub mono';
+    sub.textContent = `${dev.ip}:${dev.port}`;
+    main.append(title, sub);
 
-      row.append(main, actionSpan);
-      row.addEventListener('click', () => {
-        if (pairedMatch) {
-          connectSaved(pairedMatch.device_id);
-        } else {
-          els.manualIpInput.value = dev.ip || '';
-          els.manualPortInput.value = String(dev.port || 3456);
-          els.manualTokenInput.focus();
-          showToast('已填入局域网地址，请输入 6 位配对码');
-        }
-      });
-      els.discoveredList.appendChild(row);
-    }
+    const pairedMatch = state.pairedDevices.find((p) => p.device_id && p.device_id === dev.device_id);
+    const actionSpan = document.createElement('span');
+    actionSpan.className = 'accent-chip-btn';
+    actionSpan.textContent = pairedMatch ? '重连' : '填入';
+
+    row.append(main, actionSpan);
+    row.addEventListener('click', () => {
+      if (pairedMatch) {
+        connectSaved(pairedMatch.device_id);
+      } else if (isOnboarding) {
+        els.obIpInput.value = dev.ip || '';
+        els.obPortInput.value = String(dev.port || 3456);
+        els.obTokenInput.focus();
+        showToast('已填入局域网地址，请输入 6 位配对码');
+      } else {
+        els.manualIpInput.value = dev.ip || '';
+        els.manualPortInput.value = String(dev.port || 3456);
+        els.manualTokenInput.focus();
+        showToast('已填入局域网地址，请输入 6 位配对码');
+      }
+    });
+    container.appendChild(row);
   }
 }
 
 async function refreshDiscoveredDevices() {
   els.refreshDiscoverBtn.disabled = true;
   els.refreshDiscoverBtn.textContent = '扫描中...';
+  if (els.onboardingRefreshBtn) {
+    els.onboardingRefreshBtn.disabled = true;
+    els.onboardingRefreshBtn.textContent = '扫描中...';
+  }
   try {
     const list = await api.discoverDevices();
     if (Array.isArray(list)) {
@@ -1719,19 +1815,27 @@ async function refreshDiscoveredDevices() {
   } finally {
     els.refreshDiscoverBtn.disabled = false;
     els.refreshDiscoverBtn.textContent = '刷新扫描';
+    if (els.onboardingRefreshBtn) {
+      els.onboardingRefreshBtn.disabled = false;
+      els.onboardingRefreshBtn.textContent = '刷新';
+    }
   }
 }
 
-async function performPairing(ip, port, token) {
+async function performPairing(ip, port, token, fromOnboarding = false) {
   els.manualPairError.hidden = true;
+  els.obPairError.hidden = true;
   els.manualPairBtn.disabled = true;
+  els.obPairBtn.disabled = true;
   try {
     const paired = await api.pairAndConnect({ ip, port, token });
     upsertPairedDevice(paired);
     state.activeDeviceId = paired.device_id;
     state.connected = true;
+    state.onboardingDismissed = true;
     saveLastDeviceId(paired.device_id);
     renderCapsule();
+    updateOnboardingVisibility();
     await syncLibraryMeta(paired.device_id);
     closeAllSheets();
     showToast(`已连接 ${paired.device_name || paired.last_ip}`);
@@ -1740,10 +1844,12 @@ async function performPairing(ip, port, token) {
     }
   } catch (err) {
     const msg = err?.message || String(err);
-    els.manualPairError.textContent = `连接失败: ${msg}`;
-    els.manualPairError.hidden = false;
+    const errEl = fromOnboarding ? els.obPairError : els.manualPairError;
+    errEl.textContent = `连接失败: ${msg}`;
+    errEl.hidden = false;
   } finally {
     els.manualPairBtn.disabled = false;
+    els.obPairBtn.disabled = false;
   }
 }
 
@@ -1753,8 +1859,10 @@ async function connectSaved(deviceId) {
     upsertPairedDevice(dev);
     state.activeDeviceId = dev.device_id;
     state.connected = true;
+    state.onboardingDismissed = true;
     saveLastDeviceId(dev.device_id);
     renderCapsule();
+    updateOnboardingVisibility();
     await syncLibraryMeta(dev.device_id);
     closeAllSheets();
     showToast(`已重连 ${dev.device_name || dev.last_ip}`);
@@ -1776,7 +1884,14 @@ async function syncLibraryMeta(deviceId) {
         folders: Array.isArray(meta.folders) ? meta.folders : [],
         tags: Array.isArray(meta.tags) ? [...meta.tags].sort((a, b) => (b.count || 0) - (a.count || 0)) : []
       };
-      state.folderMap = buildFolderMap(state.libraryMeta.folders);
+      state.folderColorMap = new Map();
+      state.folderParentMap = new Map();
+      state.folderMap = buildFolderMap(
+        state.libraryMeta.folders,
+        new Map(),
+        state.folderColorMap,
+        state.folderParentMap
+      );
       renderCapsule();
       renderStickyPills();
       renderLibraryFilters();
@@ -1805,7 +1920,7 @@ async function startQrScanner() {
         els.manualIpInput.value = parsed.ip;
         els.manualPortInput.value = String(parsed.port);
         els.manualTokenInput.value = parsed.token;
-        await performPairing(parsed.ip, parsed.port, parsed.token);
+        await performPairing(parsed.ip, parsed.port, parsed.token, false);
       }
     });
   }
@@ -1825,7 +1940,75 @@ function stopQrScanner() {
   els.qrScanToggleBtn.textContent = '开启扫码';
 }
 
+async function startOnboardingQr() {
+  if (!obQrScanner) {
+    obQrScanner = new QrScanner({
+      videoEl: els.obQrVideo,
+      canvasEl: els.obQrCanvas,
+      onStatus: (msg) => {
+        els.obQrStatusText.textContent = msg;
+      },
+      onError: (err) => {
+        els.obQrStatusText.textContent = `扫码异常: ${err?.message || err}`;
+      },
+      onDetected: async (parsed) => {
+        stopOnboardingQr();
+        els.obIpInput.value = parsed.ip;
+        els.obPortInput.value = String(parsed.port);
+        els.obTokenInput.value = parsed.token;
+        await performPairing(parsed.ip, parsed.port, parsed.token, true);
+      }
+    });
+  }
+
+  els.onboardingQrBox.hidden = false;
+  try {
+    await obQrScanner.start();
+  } catch (err) {
+    els.obQrStatusText.textContent = err?.message || String(err);
+  }
+}
+
+function stopOnboardingQr() {
+  if (obQrScanner) obQrScanner.stop();
+  if (els.onboardingQrBox) els.onboardingQrBox.hidden = true;
+}
+
 /* ---------- Folder & Tag Sheets ---------- */
+
+function expandAncestorsForSelected(selectedSet) {
+  for (const id of selectedSet) {
+    let cur = state.folderParentMap.get(id);
+    while (cur) {
+      state.expandedFolderIds.add(cur);
+      cur = state.folderParentMap.get(cur);
+    }
+  }
+}
+
+function getSelectedFolderSetForMode() {
+  const editingItem = state.folderSheetMode === 'item' ? getEditingItem() : null;
+  const batchItems = state.folderSheetMode === 'queue-batch' ? getSelectedEditableQueueItems() : [];
+  if (state.folderSheetMode === 'library') {
+    return new Set(state.libFolder ? [state.libFolder] : []);
+  }
+  if (state.folderSheetMode === 'lib-edit' && state.libEditDraft) {
+    return new Set(state.libEditDraft.folders);
+  }
+  if (state.folderSheetMode === 'item' && editingItem) {
+    return new Set(getEffectiveItemMeta(editingItem).folders);
+  }
+  if (state.folderSheetMode === 'queue-batch') {
+    return new Set(
+      batchItems.length > 0
+        ? getEffectiveItemMeta(batchItems[0]).folders.filter((fid) =>
+            batchItems.every((it) => getEffectiveItemMeta(it).folders.includes(fid))
+          )
+        : []
+    );
+  }
+  return new Set(state.sticky.folders);
+}
 
 function openFolderSheet(mode) {
   closeStarPopover();
@@ -1842,33 +2025,24 @@ function openFolderSheet(mode) {
             ? `批量设置文件夹 (${state.queueSelectedIds.size} 项)`
             : '默认归档文件夹';
   els.folderSearchInput.value = '';
+  expandAncestorsForSelected(getSelectedFolderSetForMode());
   els.sheetBackdrop.hidden = false;
   els.folderSheet.hidden = false;
   renderFolderTree();
 }
 
 function renderFolderTree() {
-  const flat = flattenFolderTree(state.libraryMeta.folders);
   const query = els.folderSearchInput.value.trim().toLowerCase();
+  const flat = flattenFolderTree(
+    state.libraryMeta.folders,
+    0,
+    [],
+    query ? null : state.expandedFolderIds
+  );
   const filtered = query ? flat.filter((f) => f.name.toLowerCase().includes(query)) : flat;
   const editingItem = state.folderSheetMode === 'item' ? getEditingItem() : null;
   const batchItems = state.folderSheetMode === 'queue-batch' ? getSelectedEditableQueueItems() : [];
-  const selectedSet =
-    state.folderSheetMode === 'library'
-      ? new Set(state.libFolder ? [state.libFolder] : [])
-      : state.folderSheetMode === 'lib-edit' && state.libEditDraft
-        ? new Set(state.libEditDraft.folders)
-        : state.folderSheetMode === 'item' && editingItem
-          ? new Set(getEffectiveItemMeta(editingItem).folders)
-          : state.folderSheetMode === 'queue-batch'
-            ? new Set(
-                batchItems.length > 0
-                  ? getEffectiveItemMeta(batchItems[0]).folders.filter((fid) =>
-                      batchItems.every((it) => getEffectiveItemMeta(it).folders.includes(fid))
-                    )
-                  : []
-              )
-            : new Set(state.sticky.folders);
+  const selectedSet = getSelectedFolderSetForMode();
 
   els.folderTreeList.innerHTML = '';
   if (filtered.length === 0) {
@@ -1880,20 +2054,42 @@ function renderFolderTree() {
   }
 
   for (const folder of filtered) {
-    const row = document.createElement('button');
+    const row = document.createElement('div');
     row.className = 'folder-row';
     if (selectedSet.has(folder.id)) row.classList.add('is-selected');
-    row.type = 'button';
+    row.setAttribute('role', 'button');
     row.style.paddingLeft = `${10 + folder.depth * 16}px`;
 
     const left = document.createElement('span');
     left.className = 'folder-row-left';
+
+    if (!query && folder.hasChildren) {
+      const chev = document.createElement('button');
+      chev.className = 'folder-chevron-btn';
+      chev.type = 'button';
+      chev.textContent = folder.expanded ? '▾' : '▸';
+      chev.setAttribute('aria-label', folder.expanded ? '折叠子文件夹' : '展开子文件夹');
+      chev.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.expandedFolderIds.has(folder.id)) state.expandedFolderIds.delete(folder.id);
+        else state.expandedFolderIds.add(folder.id);
+        renderFolderTree();
+      });
+      left.appendChild(chev);
+    } else if (!query) {
+      const sp = document.createElement('span');
+      sp.className = 'folder-chevron-spacer';
+      left.appendChild(sp);
+    }
+
     const check = document.createElement('span');
     check.className = 'folder-check';
     check.textContent = selectedSet.has(folder.id) ? '✓' : '';
+    const iconSvg = createFolderSvgEl(folder.iconColor);
     const name = document.createElement('span');
-    name.textContent = `📁 ${folder.name}`;
-    left.append(check, name);
+    name.className = 'folder-name-text';
+    name.textContent = folder.name;
+    left.append(check, iconSvg, name);
     row.appendChild(left);
 
     row.addEventListener('click', () => {
@@ -2227,12 +2423,46 @@ function openPreviewModal(item) {
     els.previewTagsRow.appendChild(chip);
   }
 
+  els.previewExifRow.hidden = true;
+  els.previewExifRow.textContent = '';
+  const dev = getActiveDevice();
+  if (!isVideoExt(item.ext) && dev && state.connected) {
+    const targetId = item.id;
+    api
+      .fetchItemExif({ deviceId: dev.device_id, itemId: targetId })
+      .then((res) => {
+        if (els.previewModal.hidden || state.previewItem?.id !== targetId) return;
+        if (!res?.ok || !res?.has_exif || !res?.exif) return;
+        const ex = res.exif;
+        const cam =
+          ex.camera_make && ex.camera_model && !ex.camera_model.toLowerCase().includes(ex.camera_make.toLowerCase())
+            ? `${ex.camera_make} ${ex.camera_model}`
+            : ex.camera_model || ex.camera_make || '';
+        const parts = [
+          cam,
+          ex.lens_model || '',
+          ex.focal_length || '',
+          ex.f_number || '',
+          ex.exposure_time || '',
+          ex.iso ? `ISO ${ex.iso}` : '',
+          ex.taken_at || ''
+        ].filter(Boolean);
+        if (parts.length > 0) {
+          els.previewExifRow.textContent = parts.join(' · ');
+          els.previewExifRow.hidden = false;
+        }
+      })
+      .catch(() => {});
+  }
+
   els.previewModal.hidden = false;
 }
 
 function closePreviewModal() {
   els.previewModal.hidden = true;
   els.previewMediaWrap.innerHTML = '';
+  els.previewExifRow.hidden = true;
+  els.previewExifRow.textContent = '';
   state.previewItem = null;
 }
 
@@ -2261,6 +2491,7 @@ function handleInboundPayload(payload) {
   if (handled) {
     renderInlineMetaInputs();
     renderQueue();
+    updateOnboardingVisibility();
     switchTab('send');
     if (!hasFiles && url) {
       showToast('已填入链接，点发送即可收藏为 Eagle 书签');
@@ -2317,6 +2548,10 @@ function settlePendingDeleteBatchItem(queueId, succeeded) {
   }
   if (batch.trackedIds.size > 0) return;
 
+  if (batch.fallbackTimer) {
+    clearTimeout(batch.fallbackTimer);
+    batch.fallbackTimer = null;
+  }
   state.pendingDeleteBatch = null;
   if (!state.askDeleteOriginals) return;
   const uris = [...batch.uris.values()];
@@ -2326,6 +2561,7 @@ function settlePendingDeleteBatchItem(queueId, succeeded) {
       .then((res) => {
         if (res?.deleted > 0) showToast(`已清理 ${res.deleted} 张手机原图`);
         else if (res?.cancelled) showToast('已取消删除手机原图');
+        else if (res?.skipped > 0) showToast(`已跳过 ${res.skipped} 张受限文件`);
       })
       .catch(() => {});
   } else if (batch.hadNonMediaStore) {
@@ -2403,17 +2639,19 @@ async function bindTauriEvents() {
     await listenEvent(name, (payload) => {
       if (name === 'mdns-discovered') {
         upsertDiscoveredDevice(payload);
-        if (!els.deviceDrawer.hidden) renderDeviceLists();
+        if (!els.deviceDrawer.hidden || !els.onboardingView.hidden) renderDeviceLists();
       } else if (name === 'device-reconnected' && payload) {
         upsertPairedDevice(payload);
         if (!state.activeDeviceId || state.activeDeviceId === payload.device_id) {
           state.activeDeviceId = payload.device_id;
           state.connected = true;
+          state.onboardingDismissed = true;
           saveLastDeviceId(payload.device_id);
           renderCapsule();
+          updateOnboardingVisibility();
           syncLibraryMeta(payload.device_id);
         }
-        if (!els.deviceDrawer.hidden) renderDeviceLists();
+        if (!els.deviceDrawer.hidden || !els.onboardingView.hidden) renderDeviceLists();
       } else if (name === 'upload-progress') {
         handleUploadProgress(payload);
       } else if (name === 'download-progress' && payload) {
@@ -2671,11 +2909,45 @@ function bindDomEvents() {
     performPairing(rawIp, port, token);
   });
 
-  els.askDeleteOriginalsToggle.checked = state.askDeleteOriginals;
-  els.askDeleteOriginalsToggle.addEventListener('change', (e) => {
-    state.askDeleteOriginals = Boolean(e.target.checked);
+  syncAskDeleteOriginalsUi();
+  const applyAskDelete = (checked) => {
+    state.askDeleteOriginals = Boolean(checked);
     saveAskDeleteOriginals(state.askDeleteOriginals);
+    syncAskDeleteOriginalsUi();
     showToast(state.askDeleteOriginals ? '已开启：传完后询问删除相册原图' : '已关闭：传完不删除手机原图');
+  };
+  els.askDeleteOriginalsToggle.addEventListener('change', (e) => applyAskDelete(e.target.checked));
+  els.quickDeleteTogglePill.addEventListener('click', () => applyAskDelete(!state.askDeleteOriginals));
+
+  // Onboarding View
+  els.onboardingQrBtn.addEventListener('click', () => {
+    if (els.onboardingQrBox.hidden) startOnboardingQr();
+    else stopOnboardingQr();
+  });
+  els.obQrStopBtn.addEventListener('click', stopOnboardingQr);
+  els.onboardingRefreshBtn.addEventListener('click', refreshDiscoveredDevices);
+  els.obPairBtn.addEventListener('click', () => {
+    const rawIp = els.obIpInput.value.trim();
+    const parsedUrl = parsePairingPayload(rawIp);
+    if (parsedUrl) {
+      els.obIpInput.value = parsedUrl.ip;
+      els.obPortInput.value = String(parsedUrl.port);
+      els.obTokenInput.value = parsedUrl.token;
+      performPairing(parsedUrl.ip, parsedUrl.port, parsedUrl.token, true);
+      return;
+    }
+    const port = Number(els.obPortInput.value || 3456);
+    const token = els.obTokenInput.value.trim();
+    if (!rawIp || !token) {
+      els.obPairError.textContent = '请输入局域网 IP 和 6 位配对码';
+      els.obPairError.hidden = false;
+      return;
+    }
+    performPairing(rawIp, port, token, true);
+  });
+  els.onboardingSkipBtn.addEventListener('click', () => {
+    state.onboardingDismissed = true;
+    updateOnboardingVisibility();
   });
 
   // Library Filter & Color Sheets
@@ -2937,15 +3209,24 @@ function bindDomEvents() {
     const url = state.previewItem?.url;
     if (!url) return;
     try {
-      await navigator.clipboard?.writeText(url);
-      showToast('已复制来源链接');
+      const opened = await api.openExternalUrl(url);
+      if (opened) {
+        showToast('已在外部浏览器打开链接');
+        return;
+      }
     } catch {
-      // fallback open
+      // fallback below
     }
     try {
       window.open(url, '_blank', 'noopener');
     } catch {
       // ignore popup block
+    }
+    try {
+      await navigator.clipboard?.writeText(url);
+      showToast('已复制来源链接');
+    } catch {
+      // ignore clipboard errors
     }
   });
   els.previewEditBtn.addEventListener('click', () => {
@@ -2972,6 +3253,19 @@ function bindDomEvents() {
 }
 
 function handleAndroidBack() {
+  if (!els.onboardingView.hidden) {
+    if (!els.onboardingQrBox.hidden) {
+      stopOnboardingQr();
+      return true;
+    }
+    const now = Date.now();
+    if (now - lastRootBackAt > 2000) {
+      lastRootBackAt = now;
+      showToast('再按一次返回退出应用');
+      return true;
+    }
+    return false;
+  }
   if (!els.libColorSheet.hidden || !els.libFilterSheet.hidden) {
     closeAllSheets();
     return true;
@@ -3076,9 +3370,12 @@ async function bootstrap() {
         state.connected = false;
         renderCapsule();
       }
+    } else {
+      updateOnboardingVisibility();
+      refreshDiscoveredDevices();
     }
   } catch {
-    // stay offline ready
+    updateOnboardingVisibility();
   }
 }
 

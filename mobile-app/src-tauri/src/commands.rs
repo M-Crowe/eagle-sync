@@ -10,7 +10,7 @@ use crate::transfer::{
 };
 use core_protocol::{
     BatchUpdateItemsRequest, CreateNoteRequest, CreateNoteResponse, DuplicateCandidate,
-    DuplicateCheckResponse, LibraryMeta, PagedItemsResponse, UpdateItemResponse,
+    DuplicateCheckResponse, ItemExifResponse, LibraryMeta, PagedItemsResponse, UpdateItemResponse,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
@@ -316,4 +316,19 @@ pub async fn consume_pending_inbound(
     app: AppHandle,
 ) -> Result<Option<InboundSharePayload>, String> {
     android_bridge::consume_pending_inbound(&app).await
+}
+
+#[tauri::command]
+pub async fn fetch_item_exif(
+    state: State<'_, AppCore>,
+    device_id: String,
+    item_id: String,
+) -> Result<ItemExifResponse, String> {
+    let device = require_device(&state.store, &device_id)?;
+    transfer::fetch_item_exif(&state.http, &device, &item_id).await
+}
+
+#[tauri::command]
+pub async fn open_external_url(app: AppHandle, url: String) -> Result<bool, String> {
+    android_bridge::open_external_url(&app, url).await
 }

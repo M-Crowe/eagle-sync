@@ -192,6 +192,29 @@ async fn main() {
     assert_eq!(filtered_items.total, 1, "expected 1 item matching color+min_star+ext filter");
     assert_eq!(filtered_items.items[0].id, cfg.download_id);
 
+    // 3b. Fetch EXIF (JPEG with EXIF on ITEM002 + non-EXIF PNG fallback on ITEM001)
+    let exif_jpg = transfer::fetch_item_exif(&http, &paired, "ITEM002")
+        .await
+        .expect("fetch_item_exif ITEM002 failed");
+    assert!(exif_jpg.ok && exif_jpg.has_exif, "expected has_exif=true for ITEM002 JPEG");
+    assert_eq!(exif_jpg.exif.camera_make.as_deref(), Some("SONY"));
+    assert_eq!(exif_jpg.exif.camera_model.as_deref(), Some("ILCE-7M4"));
+    assert_eq!(exif_jpg.exif.focal_length.as_deref(), Some("35mm"));
+    assert_eq!(exif_jpg.exif.f_number.as_deref(), Some("f/1.8"));
+    assert_eq!(exif_jpg.exif.exposure_time.as_deref(), Some("1/250s"));
+    assert_eq!(exif_jpg.exif.iso, Some(100));
+
+    let exif_png = transfer::fetch_item_exif(&http, &paired, &cfg.download_id)
+        .await
+        .expect("fetch_item_exif PNG failed");
+    assert!(exif_png.ok && !exif_png.has_exif, "expected has_exif=false for non-EXIF PNG");
+
+    assert_eq!(
+        eagle_sync_mobile_lib::android_bridge::validate_external_url("https://eagle.cool/v12").unwrap(),
+        "https://eagle.cool/v12"
+    );
+    assert!(eagle_sync_mobile_lib::android_bridge::validate_external_url("javascript:alert(1)").is_err());
+
     // 4. Duplicate check via POST /v2/items/check-duplicates
     let dup_res = transfer::check_duplicates(
         &http,

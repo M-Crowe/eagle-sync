@@ -246,6 +246,30 @@ pub struct DuplicateCheckResponse {
     pub matches: Vec<DuplicateMatch>,
 }
 
+/// Extracted EXIF metadata fields for an image item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemExifInfo {
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub focal_length: Option<String>,
+    pub f_number: Option<String>,
+    pub exposure_time: Option<String>,
+    pub iso: Option<u32>,
+    pub taken_at: Option<String>,
+    pub software: Option<String>,
+}
+
+/// Response body for `GET /v2/items/:id/exif`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemExifResponse {
+    pub ok: bool,
+    pub has_exif: bool,
+    pub exif: ItemExifInfo,
+}
+
 /// Real-time WebSocket event pushed over `/v2/ws`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -493,5 +517,24 @@ mod tests {
         );
         let evt_back: WsEvent = serde_json::from_value(evt_val).unwrap();
         assert_eq!(evt_back, evt);
+
+        let exif_resp = ItemExifResponse {
+            ok: true,
+            has_exif: true,
+            exif: ItemExifInfo {
+                camera_make: Some("SONY".to_string()),
+                camera_model: Some("ILCE-7M4".to_string()),
+                lens_model: Some("FE 35mm F1.4 GM".to_string()),
+                focal_length: Some("35mm".to_string()),
+                f_number: Some("f/1.8".to_string()),
+                exposure_time: Some("1/250s".to_string()),
+                iso: Some(100),
+                taken_at: Some("2026-12-01 14:30:00".to_string()),
+                software: Some("Lightroom".to_string()),
+            },
+        };
+        let exif_back: ItemExifResponse =
+            serde_json::from_str(&serde_json::to_string(&exif_resp).unwrap()).unwrap();
+        assert_eq!(exif_back, exif_resp);
     }
 }

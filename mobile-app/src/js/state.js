@@ -79,30 +79,38 @@ export function saveLastDeviceId(deviceId) {
   }
 }
 
-export function flattenFolderTree(nodes, depth = 0, out = []) {
-  if (!Array.isArray(nodes)) return out;
+export function flattenFolderTree(nodes, depth = 0, out = [], expandedIds = null, parentExpanded = true) {
+  if (!Array.isArray(nodes) || !parentExpanded) return out;
   for (const node of nodes) {
     if (!node || !node.id) continue;
+    const id = String(node.id);
+    const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+    const expanded = expandedIds ? expandedIds.has(id) : true;
     out.push({
-      id: String(node.id),
+      id,
       name: String(node.name || '未命名文件夹'),
       iconColor: node.icon_color || '',
-      depth
+      depth,
+      hasChildren,
+      expanded
     });
-    if (Array.isArray(node.children) && node.children.length > 0) {
-      flattenFolderTree(node.children, depth + 1, out);
+    if (hasChildren && expanded) {
+      flattenFolderTree(node.children, depth + 1, out, expandedIds, true);
     }
   }
   return out;
 }
 
-export function buildFolderMap(nodes, map = new Map()) {
+export function buildFolderMap(nodes, map = new Map(), colorMap = new Map(), parentMap = new Map(), parentId = '') {
   if (!Array.isArray(nodes)) return map;
   for (const node of nodes) {
     if (!node || !node.id) continue;
-    map.set(String(node.id), String(node.name || '未命名'));
+    const id = String(node.id);
+    map.set(id, String(node.name || '未命名'));
+    if (node.icon_color) colorMap.set(id, String(node.icon_color));
+    if (parentId) parentMap.set(id, parentId);
     if (Array.isArray(node.children) && node.children.length > 0) {
-      buildFolderMap(node.children, map);
+      buildFolderMap(node.children, map, colorMap, parentMap, id);
     }
   }
   return map;
@@ -135,6 +143,10 @@ export function createInitialState() {
       tags: []
     },
     folderMap: new Map(),
+    folderColorMap: new Map(),
+    folderParentMap: new Map(),
+    expandedFolderIds: new Set(),
+    onboardingDismissed: false,
     sticky: loadStickyMeta(),
     annotation: '',
     website: '',

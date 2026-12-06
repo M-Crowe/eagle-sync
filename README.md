@@ -29,6 +29,13 @@ eagle-sync/
 
 ## 版本演进
 
+### `v1.2.1`
+- **桌面图标与折叠文件夹树**：修复 `drawable-v24` 残留矢量导致已安装桌面图标不更新的问题（切回深色自适应图标）；移除丑陋的 `📁` emoji，改为可折叠树形文件夹与矢量图标。
+- **预览「编辑」与外部浏览器跳转**：修复底部抽屉 `z-index` 被大图预览遮挡的问题；点击来源链接默认调用 Android 系统浏览器打开。
+- **图片 EXIF 展示**：桌面引擎集成 `kamadak-exif` 新增 `GET /v2/items/:id/exif`，大图预览自动展示相机、镜头、焦距、光圈、快门、ISO 与拍摄时间。
+- **删除手机原图修复与可见开关**：修复 Android 13–16 `MediaStore` 预检屏蔽小米/OEM 相册 URI 的问题，并新增 `_data` / `(DISPLAY_NAME, SIZE)` 唯一匹配兜底与快捷开关。
+- **首次引导页与按钮居中**：无已配对设备时自动进入引导页完成扫描/扫码/配对后再进主界面；修复局域网「重连」等胶囊按钮居中对齐。
+
 ### `v1.2.0`
 - **电脑图库反向整理（#1）**：打通 `PATCH /v2/items/:id`、`POST /v2/items/batch-update` 与 Eagle Bridge `/internal/item/update`，支持手机端单图/批量修改星级、标签（支持批量追加）、文件夹、注释与来源链接并即时同步内存索引与 WebSocket。
 - **纯链接 / 纯文本灵感入库（#2）**：新增 `POST /v2/note` 与 `/internal/note`，无图时也可直接将网址通过 `eagle.item.addBookmark` 或纯文本 `.txt` 卡片存入 Eagle。

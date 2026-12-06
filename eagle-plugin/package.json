@@ -1,6 +1,6 @@
 {
   "name": "eagle-sync",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Eagle 4.0 thin plugin bridge and narrow-card UI for Eagle Sync v2",
   "main": "index.html",
   "private": true,
