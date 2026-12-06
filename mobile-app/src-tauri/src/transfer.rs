@@ -2,7 +2,9 @@ use crate::store::PairedDevice;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use core_protocol::{
-    DeviceInfo, LibraryMeta, PagedItemsResponse, UploadMeta, HEADER_AUTH_TOKEN, HEADER_UPLOAD_META,
+    BatchUpdateItemsRequest, CreateNoteRequest, CreateNoteResponse, DeviceInfo, DuplicateCandidate,
+    DuplicateCheckRequest, DuplicateCheckResponse, LibraryMeta, PagedItemsResponse,
+    UpdateItemRequest, UpdateItemResponse, UploadMeta, HEADER_AUTH_TOKEN, HEADER_UPLOAD_META,
 };
 use futures_util::future::join_all;
 use futures_util::StreamExt;
@@ -236,33 +238,68 @@ pub async fn fetch_library_meta(
         .map_err(|e| format!("invalid /v2/meta JSON: {}", e))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Default)]
+pub struct ItemsFilterParams {
+    pub q: Option<String>,
+    pub folder: Option<String>,
+    pub tag: Option<String>,
+    pub unfiled: Option<bool>,
+    pub star: Option<u8>,
+    pub min_star: Option<u8>,
+    pub ext: Option<String>,
+    pub sort: Option<String>,
+    pub color: Option<String>,
+    pub tolerance: Option<f64>,
+    pub page: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub fn build_items_query(params: &ItemsFilterParams) -> Vec<(&'static str, String)> {
+    let mut query: Vec<(&'static str, String)> = Vec::new();
+    if let Some(q_val) = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("q", q_val.to_string()));
+    }
+    if let Some(f_val) = params.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("folder", f_val.to_string()));
+    }
+    if let Some(t_val) = params.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("tag", t_val.to_string()));
+    }
+    if params.unfiled == Some(true) {
+        query.push(("unfiled", "true".to_string()));
+    }
+    if let Some(star) = params.star {
+        query.push(("star", star.min(5).to_string()));
+    }
+    if let Some(min_star) = params.min_star {
+        query.push(("min_star", min_star.clamp(1, 5).to_string()));
+    }
+    if let Some(ext_val) = params.ext.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("ext", ext_val.to_string()));
+    }
+    if let Some(sort_val) = params.sort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("sort", sort_val.to_string()));
+    }
+    if let Some(color_val) = params.color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("color", color_val.to_string()));
+        if let Some(tol) = params.tolerance {
+            if tol.is_finite() && tol >= 0.0 {
+                query.push(("tolerance", tol.to_string()));
+            }
+        }
+    }
+    query.push(("page", params.page.unwrap_or(1).max(1).to_string()));
+    query.push(("limit", params.limit.unwrap_or(60).clamp(1, 200).to_string()));
+    query
+}
+
 pub async fn fetch_items(
     client: &reqwest::Client,
     device: &PairedDevice,
-    q: Option<String>,
-    folder: Option<String>,
-    tag: Option<String>,
-    unfiled: Option<bool>,
-    page: Option<usize>,
-    limit: Option<usize>,
+    params: ItemsFilterParams,
 ) -> Result<PagedItemsResponse, String> {
     let url = format!("{}/v2/items", base_url(&device.last_ip, device.port));
-    let mut query: Vec<(&str, String)> = Vec::new();
-    if let Some(q_val) = q.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        query.push(("q", q_val));
-    }
-    if let Some(f_val) = folder.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        query.push(("folder", f_val));
-    }
-    if let Some(t_val) = tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        query.push(("tag", t_val));
-    }
-    if unfiled == Some(true) {
-        query.push(("unfiled", "true".to_string()));
-    }
-    query.push(("page", page.unwrap_or(1).max(1).to_string()));
-    query.push(("limit", limit.unwrap_or(60).clamp(1, 200).to_string()));
+    let query = build_items_query(&params);
 
     let resp = client
         .get(&url)
@@ -284,6 +321,162 @@ pub async fn fetch_items(
     resp.json::<PagedItemsResponse>()
         .await
         .map_err(|e| format!("invalid /v2/items JSON: {}", e))
+}
+
+pub async fn update_library_items(
+    client: &reqwest::Client,
+    device: &PairedDevice,
+    mut req: BatchUpdateItemsRequest,
+) -> Result<UpdateItemResponse, String> {
+    req.item_ids = req
+        .item_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if req.item_ids.is_empty() {
+        return Err("item_ids cannot be empty".to_string());
+    }
+    if let Some(star) = req.star {
+        req.star = Some(star.min(5));
+    }
+
+    let base = base_url(&device.last_ip, device.port);
+    let resp = if req.item_ids.len() == 1 {
+        let id = &req.item_ids[0];
+        let url = format!("{}/v2/items/{}", base, urlencoding::encode(id));
+        let single = UpdateItemRequest {
+            folders: req.folders,
+            tags: req.tags,
+            tags_add: req.tags_add,
+            tags_remove: req.tags_remove,
+            star: req.star,
+            annotation: req.annotation,
+            website: req.website,
+        };
+        client
+            .patch(&url)
+            .header(HEADER_AUTH_TOKEN, device.token.trim())
+            .json(&single)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("PATCH /v2/items/{} failed: {}", id, e))?
+    } else {
+        let url = format!("{}/v2/items/batch-update", base);
+        client
+            .post(&url)
+            .header(HEADER_AUTH_TOKEN, device.token.trim())
+            .json(&req)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| format!("POST /v2/items/batch-update failed: {}", e))?
+    };
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Unauthorized: pairing token rejected".to_string());
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed reading item update response: {}", e))?;
+    if !status.is_success() {
+        if let Ok(parsed) = serde_json::from_str::<UpdateItemResponse>(&text) {
+            if let Some(err) = parsed.error {
+                return Err(err);
+            }
+        }
+        return Err(format!("item update failed ({}): {}", status, text));
+    }
+
+    serde_json::from_str::<UpdateItemResponse>(&text)
+        .map_err(|e| format!("invalid item update JSON ({}): {}", e, text))
+}
+
+pub async fn send_note_or_bookmark(
+    client: &reqwest::Client,
+    device: &PairedDevice,
+    mut note: CreateNoteRequest,
+) -> Result<CreateNoteResponse, String> {
+    note.website = note
+        .website
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    note.annotation = note.annotation.trim().to_string();
+    note.star = note.star.min(5);
+
+    if note.website.is_none() && note.annotation.is_empty() {
+        return Err("website or annotation is required".to_string());
+    }
+
+    let url = format!("{}/v2/note", base_url(&device.last_ip, device.port));
+    let resp = client
+        .post(&url)
+        .header(HEADER_AUTH_TOKEN, device.token.trim())
+        .json(&note)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("POST /v2/note failed: {}", e))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Unauthorized: pairing token rejected".to_string());
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed reading /v2/note response: {}", e))?;
+    if !status.is_success() {
+        if let Ok(parsed) = serde_json::from_str::<CreateNoteResponse>(&text) {
+            if let Some(err) = parsed.error {
+                return Err(err);
+            }
+        }
+        return Err(format!("POST /v2/note failed ({}): {}", status, text));
+    }
+
+    serde_json::from_str::<CreateNoteResponse>(&text)
+        .map_err(|e| format!("invalid /v2/note JSON ({}): {}", e, text))
+}
+
+pub async fn check_duplicates(
+    client: &reqwest::Client,
+    device: &PairedDevice,
+    candidates: Vec<DuplicateCandidate>,
+) -> Result<DuplicateCheckResponse, String> {
+    if candidates.is_empty() {
+        return Ok(DuplicateCheckResponse {
+            matches: Vec::new(),
+        });
+    }
+
+    let url = format!("{}/v2/items/check-duplicates", base_url(&device.last_ip, device.port));
+    let resp = client
+        .post(&url)
+        .header(HEADER_AUTH_TOKEN, device.token.trim())
+        .json(&DuplicateCheckRequest { candidates })
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|e| format!("POST /v2/items/check-duplicates failed: {}", e))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Unauthorized: pairing token rejected".to_string());
+    }
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("POST /v2/items/check-duplicates failed ({}): {}", status, text));
+    }
+
+    resp.json::<DuplicateCheckResponse>()
+        .await
+        .map_err(|e| format!("invalid /v2/items/check-duplicates JSON: {}", e))
 }
 
 pub async fn upload_files<R: Runtime>(
@@ -972,5 +1165,88 @@ mod tests {
         assert_eq!(std::fs::read_dir(&shared_out).unwrap().count(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn items_query_builder_forwards_filters_and_skips_empty() {
+        let query = build_items_query(&ItemsFilterParams {
+            q: Some("  hero ".to_string()),
+            folder: Some("".to_string()),
+            tag: Some("UI".to_string()),
+            unfiled: Some(false),
+            star: Some(5),
+            min_star: Some(4),
+            ext: Some("png,jpg".to_string()),
+            sort: Some("star_desc".to_string()),
+            color: Some("#3B82F6".to_string()),
+            tolerance: Some(120.5),
+            page: Some(2),
+            limit: Some(60),
+        });
+        assert_eq!(
+            query,
+            vec![
+                ("q", "hero".to_string()),
+                ("tag", "UI".to_string()),
+                ("star", "5".to_string()),
+                ("min_star", "4".to_string()),
+                ("ext", "png,jpg".to_string()),
+                ("sort", "star_desc".to_string()),
+                ("color", "#3B82F6".to_string()),
+                ("tolerance", "120.5".to_string()),
+                ("page", "2".to_string()),
+                ("limit", "60".to_string()),
+            ]
+        );
+
+        let minimal = build_items_query(&ItemsFilterParams {
+            color: Some("   ".to_string()),
+            tolerance: Some(90.0),
+            ..Default::default()
+        });
+        assert_eq!(
+            minimal,
+            vec![("page", "1".to_string()), ("limit", "60".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_and_note_validate_empty_inputs_before_http() {
+        let client = build_http_client();
+        let dev = PairedDevice {
+            device_id: "d1".to_string(),
+            last_ip: "127.0.0.1".to_string(),
+            port: 1,
+            token: "tok".to_string(),
+            ..Default::default()
+        };
+
+        let upd_err = update_library_items(
+            &client,
+            &dev,
+            BatchUpdateItemsRequest {
+                item_ids: vec!["   ".to_string()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(upd_err.contains("item_ids"));
+
+        let note_err = send_note_or_bookmark(
+            &client,
+            &dev,
+            CreateNoteRequest {
+                website: Some("  ".to_string()),
+                annotation: "   ".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(note_err.contains("website or annotation"));
+
+        let dup_empty = check_duplicates(&client, &dev, vec![]).await.unwrap();
+        assert!(dup_empty.matches.is_empty());
     }
 }

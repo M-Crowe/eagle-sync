@@ -58,16 +58,55 @@ export const api = {
   fetchLibraryMeta: (deviceId) =>
     invokeCmd('fetch_library_meta', { deviceId }),
 
-  fetchItems: ({ deviceId, q = '', folder = '', tag = '', unfiled = false, page = 1, limit = 60 }) =>
+  fetchItems: ({
+    deviceId,
+    q = '',
+    folder = '',
+    tag = '',
+    unfiled = false,
+    star = null,
+    minStar = null,
+    ext = '',
+    sort = '',
+    color = '',
+    tolerance = null,
+    page = 1,
+    limit = 60
+  }) =>
     invokeCmd('fetch_items', {
       deviceId,
       q: q || null,
       folder: folder || null,
       tag: tag || null,
       unfiled: Boolean(unfiled),
+      star: star !== null && star !== undefined ? Number(star) : null,
+      minStar: minStar !== null && minStar !== undefined ? Number(minStar) : null,
+      ext: ext || null,
+      sort: sort || null,
+      color: color || null,
+      tolerance: tolerance !== null && tolerance !== undefined ? Number(tolerance) : null,
       page,
       limit
     }),
+
+  updateLibraryItems: ({ deviceId, req }) =>
+    invokeCmd('update_library_items', { deviceId, req }),
+
+  sendNoteOrBookmark: ({ deviceId, note }) =>
+    invokeCmd('send_note_or_bookmark', { deviceId, note }),
+
+  checkDuplicates: ({ deviceId, candidates }) =>
+    isTauriRuntime() && Array.isArray(candidates) && candidates.length > 0
+      ? invokeCmd('check_duplicates', { deviceId, candidates })
+      : Promise.resolve({ matches: [] }),
+
+  saveItemsToGallery: ({ deviceId, items }) =>
+    invokeCmd('save_items_to_gallery', { deviceId, items }),
+
+  requestDeleteOriginals: (uris) =>
+    isTauriRuntime() && Array.isArray(uris) && uris.length > 0
+      ? invokeCmd('request_delete_originals', { uris })
+      : Promise.resolve({ deleted: 0, cancelled: false, skipped: 0 }),
 
   uploadFiles: ({ deviceId, files, meta }) =>
     invokeCmd('upload_files', { deviceId, files, meta }),

@@ -33,6 +33,7 @@
             <span id="queueHintText" class="queue-hint">点击设属性 · 长按多选</span>
           </div>
           <div class="queue-actions">
+            <button id="skipDuplicatesBtn" class="mini-warn-btn" type="button" hidden>跳过重复 (0)</button>
             <button id="queueSelectAllBtn" class="mini-ghost-btn" type="button" hidden>全选</button>
             <button id="queueSelectToggleBtn" class="mini-ghost-btn" type="button">多选</button>
             <button id="addMoreBtn" class="mini-ghost-btn" type="button">+ 添加</button>
@@ -139,7 +140,12 @@
         <div class="lib-filter-row">
           <button id="libFolderFilterPill" class="filter-pill" type="button">📁 <span id="libFolderFilterLabel">文件夹</span></button>
           <button id="libTagFilterPill" class="filter-pill" type="button"># <span id="libTagFilterLabel">标签</span></button>
+          <button id="libStarFilterPill" class="filter-pill" type="button">★ <span id="libStarFilterLabel">星级</span></button>
+          <button id="libExtFilterPill" class="filter-pill" type="button"><span id="libExtFilterLabel">格式</span></button>
+          <button id="libColorFilterPill" class="filter-pill" type="button"><span id="libColorDot" class="color-dot" hidden></span><span id="libColorFilterLabel">颜色</span></button>
+          <button id="libSortFilterPill" class="filter-pill" type="button"><span id="libSortFilterLabel">最新</span></button>
           <button id="libUnfiledFilterPill" class="filter-pill" type="button">未分类</button>
+          <button id="libResetFiltersBtn" class="filter-pill is-reset" type="button" hidden>重置</button>
           <span id="libTotalCount" class="lib-total-badge"></span>
         </div>
       </div>
@@ -166,8 +172,10 @@
         </div>
         <div class="selection-bar-row">
           <button id="cancelSelectBtn" class="mini-ghost-btn" type="button">取消</button>
+          <button id="editSelectedBtn" class="mini-ghost-btn" type="button">整理</button>
+          <button id="saveSelectedBtn" class="mini-ghost-btn" type="button">存相册</button>
           <button id="shareSelectedBtn" class="primary-share-btn" type="button">
-            分享到微信 / 其他 App (<span id="selectedCountNum">0</span>)
+            分享 (<span id="selectedCountNum">0</span>)
           </button>
         </div>
       </div>
@@ -237,6 +245,20 @@
         </div>
         <div id="pairedList" class="device-list"></div>
       </div>
+
+      <!-- Transfer Preferences -->
+      <div class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">传输偏好</span>
+        </div>
+        <label class="pref-toggle-row" for="askDeleteOriginalsToggle">
+          <div class="pref-text-wrap">
+            <span class="pref-title">传完后询问删除手机原图</span>
+            <span class="pref-sub">默认关闭 · 仅对系统相册原图弹窗确认</span>
+          </div>
+          <input id="askDeleteOriginalsToggle" class="pref-checkbox" type="checkbox" />
+        </label>
+      </div>
     </div>
   </section>
 
@@ -281,11 +303,56 @@
         <div id="previewName" class="preview-name"></div>
         <div id="previewMetaSub" class="preview-sub"></div>
       </div>
-      <button id="previewShareBtn" class="accent-chip-btn" type="button">分享</button>
     </div>
     <div id="previewMediaWrap" class="preview-media-wrap"></div>
-    <div id="previewTagsRow" class="preview-tags-row"></div>
+    <div id="previewMetaPanel" class="preview-meta-panel">
+      <div id="previewPalettesRow" class="preview-palettes-row" hidden></div>
+      <div id="previewAnnotation" class="preview-annotation" hidden></div>
+      <button id="previewUrlBtn" class="preview-url-btn mono" type="button" hidden></button>
+      <div id="previewTagsRow" class="preview-tags-row"></div>
+    </div>
+    <div class="preview-footer">
+      <button id="previewEditBtn" class="mini-ghost-btn preview-action-btn" type="button">编辑</button>
+      <button id="previewSaveBtn" class="mini-ghost-btn preview-action-btn" type="button">存相册</button>
+      <button id="previewShareBtn" class="primary-small-btn preview-action-btn" type="button">分享</button>
+    </div>
   </div>
+
+  <!-- Library Filter Options Sheet (Star / Format / Sort) -->
+  <section id="libFilterSheet" class="bottom-sheet" hidden role="dialog" aria-label="筛选条件">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <h2 id="libFilterSheetTitle" class="sheet-title">筛选</h2>
+      <button id="closeLibFilterSheetBtn" class="sheet-close-btn" type="button">完成</button>
+    </div>
+    <div id="libFilterOptionsList" class="sheet-body tree-list"></div>
+  </section>
+
+  <!-- Library Color Search Sheet -->
+  <section id="libColorSheet" class="bottom-sheet" hidden role="dialog" aria-label="按颜色搜图">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <h2 class="sheet-title">按颜色搜图</h2>
+      <div class="sheet-header-actions">
+        <button id="clearColorFilterBtn" class="mini-ghost-btn" type="button">清除</button>
+        <button id="closeColorSheetBtn" class="sheet-close-btn" type="button">完成</button>
+      </div>
+    </div>
+    <div class="sheet-body color-sheet-body">
+      <div id="colorPresetGrid" class="color-preset-grid"></div>
+      <div class="color-custom-row">
+        <input id="colorNativeInput" class="color-native-input" type="color" value="#3b82f6" aria-label="自定义取色" />
+        <input id="colorHexInput" class="field-input mono" type="text" maxlength="7" placeholder="#RRGGBB" autocomplete="off" />
+        <button id="applyColorBtn" class="primary-small-btn" type="button">搜索</button>
+      </div>
+      <div id="colorToleranceRow" class="color-tolerance-row">
+        <span class="muted-text">匹配容差</span>
+        <button class="mini-ghost-btn tol-btn" type="button" data-tol="60">精准</button>
+        <button class="mini-ghost-btn tol-btn is-active" type="button" data-tol="100">适中</button>
+        <button class="mini-ghost-btn tol-btn" type="button" data-tol="150">宽松</button>
+      </div>
+    </div>
+  </section>
 
   <!-- Per-Item Metadata Inspector Half-Sheet -->
   <section id="itemMetaSheet" class="bottom-sheet item-meta-sheet" hidden role="dialog" aria-label="单图属性设置">

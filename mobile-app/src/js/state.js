@@ -1,7 +1,35 @@
 const STICKY_STORAGE_KEY = 'eagle_sync_sticky_meta_v2';
 const ACTIVE_DEVICE_STORAGE_KEY = 'eagle_sync_active_device_id';
+const ASK_DELETE_ORIGINALS_KEY = 'eagle_sync_ask_delete_originals_v1';
 
 const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi']);
+
+export function loadAskDeleteOriginals() {
+  try {
+    return window.localStorage.getItem(ASK_DELETE_ORIGINALS_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveAskDeleteOriginals(enabled) {
+  try {
+    window.localStorage.setItem(ASK_DELETE_ORIGINALS_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // ignore
+  }
+}
+
+export function paletteToHex(rgb) {
+  if (!Array.isArray(rgb) || rgb.length < 3) return '';
+  return (
+    '#' +
+    rgb
+      .slice(0, 3)
+      .map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))).toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
 
 export function loadStickyMeta() {
   try {
@@ -114,6 +142,8 @@ export function createInitialState() {
     websiteOpen: false,
     queue: [],
     uploading: false,
+    askDeleteOriginals: loadAskDeleteOriginals(),
+    pendingDeleteBatch: null,
     // Library browsing state
     libItems: [],
     libTotal: 0,
@@ -124,15 +154,25 @@ export function createInitialState() {
     libFolder: '',
     libTag: '',
     libUnfiled: false,
+    libStar: null,
+    libMinStar: null,
+    libExt: '',
+    libSort: 'mtime_desc',
+    libColor: '',
+    libTolerance: 100,
     multiSelectMode: false,
     selectedIds: new Set(),
     queueSelectMode: false,
     queueSelectedIds: new Set(),
     downloading: false,
-    // Sheet context: 'send' | 'library' | 'item' | 'queue-batch'
+    // Sheet context: 'send' | 'library' | 'item' | 'queue-batch' | 'lib-edit'
     folderSheetMode: 'send',
     tagSheetMode: 'send',
+    itemMetaMode: 'queue',
     editingQueueId: null,
+    editingLibItems: [],
+    libEditDraft: null,
+    libFilterSheetKind: '',
     previewItem: null
   };
 }

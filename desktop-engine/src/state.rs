@@ -2,8 +2,9 @@ use crate::config::{save_config, EngineConfig};
 use crate::index::LibraryIndex;
 use crate::mdns::MdnsAdvertiser;
 use core_protocol::{
-    InternalImportRequest, InternalImportResponse, InternalMetaResponse, LibraryMeta, UploadMeta,
-    WsEvent, HEADER_BRIDGE_TOKEN,
+    CreateNoteRequest, InternalImportRequest, InternalImportResponse, InternalMetaResponse,
+    InternalUpdateItemRequest, LibraryMeta, UpdateItemResponse, UploadMeta, WsEvent,
+    HEADER_BRIDGE_TOKEN,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -125,6 +126,96 @@ impl AppState {
         resp.json::<InternalMetaResponse>()
             .await
             .map_err(|e| format!("invalid /internal/meta JSON: {}", e))
+    }
+
+    pub async fn broadcast_meta_update(&self) {
+        if let Ok(meta) = self.fetch_bridge_meta().await {
+            let new_name = if meta.library_name.trim().is_empty() {
+                "Eagle Library".to_string()
+            } else {
+                meta.library_name.clone()
+            };
+            let _ = self.ws_tx.send(WsEvent::MetaUpdated(LibraryMeta {
+                library_name: new_name,
+                folders: meta.folders,
+                tags: meta.tags,
+            }));
+        }
+    }
+
+    pub async fn update_items_via_bridge(
+        &self,
+        req: &InternalUpdateItemRequest,
+    ) -> Result<(u16, UpdateItemResponse), String> {
+        let url = format!("http://127.0.0.1:{}/internal/item/update", self.bridge_port);
+        let resp = self
+            .http_client
+            .post(&url)
+            .header(HEADER_BRIDGE_TOKEN, &self.bridge_token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("bridge request failed: {}", e))?;
+
+        let status_code = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed reading bridge response: {}", e))?;
+
+        let parsed: UpdateItemResponse = serde_json::from_str(&text).unwrap_or_else(|_| {
+            UpdateItemResponse {
+                ok: false,
+                updated_ids: Vec::new(),
+                failed: Vec::new(),
+                error: Some(if text.trim().is_empty() {
+                    format!("bridge /internal/item/update returned {}", status_code)
+                } else {
+                    text
+                }),
+            }
+        });
+
+        Ok((status_code, parsed))
+    }
+
+    pub async fn create_note_via_bridge(
+        &self,
+        req: &CreateNoteRequest,
+    ) -> Result<InternalImportResponse, (u16, String)> {
+        let url = format!("http://127.0.0.1:{}/internal/note", self.bridge_port);
+        let resp = self
+            .http_client
+            .post(&url)
+            .header(HEADER_BRIDGE_TOKEN, &self.bridge_token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| (502, format!("bridge request failed: {}", e)))?;
+
+        let status_code = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| (502, format!("failed reading bridge response: {}", e)))?;
+
+        let parsed: InternalImportResponse = serde_json::from_str(&text).map_err(|e| {
+            (
+                if status_code >= 400 { status_code } else { 502 },
+                format!("invalid /internal/note JSON: {} ({})", e, text),
+            )
+        })?;
+
+        if status_code >= 400 || !parsed.ok {
+            return Err((
+                if status_code >= 400 { status_code } else { 500 },
+                parsed
+                    .error
+                    .unwrap_or_else(|| format!("bridge /internal/note returned {}", status_code)),
+            ));
+        }
+
+        Ok(parsed)
     }
 
     pub async fn rebuild_index_from_path(&self, path: &str) -> usize {

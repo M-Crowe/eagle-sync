@@ -1,12 +1,17 @@
 use crate::android_bridge::{
-    self, InboundSharePayload, ShareOutResult, StagedFile,
+    self, DeleteOriginalsResult, InboundSharePayload, SaveToGalleryResult, ShareOutResult,
+    StagedFile,
 };
 use crate::mdns::{DiscoveredDevice, NetworkManager, EVENT_DEVICE_RECONNECTED};
 use crate::store::{now_ms, PairedDevice, PairedStore};
 use crate::transfer::{
-    self, DownloadItemInput, UploadBatchResult, UploadFileInput, UploadFileResult, UploadMetaInput,
+    self, DownloadItemInput, ItemsFilterParams, UploadBatchResult, UploadFileInput,
+    UploadFileResult, UploadMetaInput,
 };
-use core_protocol::{LibraryMeta, PagedItemsResponse};
+use core_protocol::{
+    BatchUpdateItemsRequest, CreateNoteRequest, CreateNoteResponse, DuplicateCandidate,
+    DuplicateCheckResponse, LibraryMeta, PagedItemsResponse, UpdateItemResponse,
+};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
@@ -171,11 +176,89 @@ pub async fn fetch_items(
     folder: Option<String>,
     tag: Option<String>,
     unfiled: Option<bool>,
+    star: Option<u8>,
+    min_star: Option<u8>,
+    ext: Option<String>,
+    sort: Option<String>,
+    color: Option<String>,
+    tolerance: Option<f64>,
     page: Option<usize>,
     limit: Option<usize>,
 ) -> Result<PagedItemsResponse, String> {
     let device = require_device(&state.store, &device_id)?;
-    transfer::fetch_items(&state.http, &device, q, folder, tag, unfiled, page, limit).await
+    transfer::fetch_items(
+        &state.http,
+        &device,
+        ItemsFilterParams {
+            q,
+            folder,
+            tag,
+            unfiled,
+            star,
+            min_star,
+            ext,
+            sort,
+            color,
+            tolerance,
+            page,
+            limit,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn update_library_items(
+    state: State<'_, AppCore>,
+    device_id: String,
+    req: BatchUpdateItemsRequest,
+) -> Result<UpdateItemResponse, String> {
+    let device = require_device(&state.store, &device_id)?;
+    transfer::update_library_items(&state.http, &device, req).await
+}
+
+#[tauri::command]
+pub async fn send_note_or_bookmark(
+    state: State<'_, AppCore>,
+    device_id: String,
+    note: CreateNoteRequest,
+) -> Result<CreateNoteResponse, String> {
+    let device = require_device(&state.store, &device_id)?;
+    transfer::send_note_or_bookmark(&state.http, &device, note).await
+}
+
+#[tauri::command]
+pub async fn check_duplicates(
+    state: State<'_, AppCore>,
+    device_id: String,
+    candidates: Vec<DuplicateCandidate>,
+) -> Result<DuplicateCheckResponse, String> {
+    let device = require_device(&state.store, &device_id)?;
+    transfer::check_duplicates(&state.http, &device, candidates).await
+}
+
+#[tauri::command]
+pub async fn save_items_to_gallery(
+    app: AppHandle,
+    state: State<'_, AppCore>,
+    device_id: String,
+    items: Vec<DownloadItemInput>,
+) -> Result<SaveToGalleryResult, String> {
+    let device = require_device(&state.store, &device_id)?;
+    let cache_dir = transfer::resolve_cache_dir(&app);
+    let paths =
+        transfer::download_items_to_cache(&app, &state.http, &device, &cache_dir, items).await?;
+    let res = android_bridge::save_to_gallery(&app, paths.clone()).await?;
+    let _ = transfer::cleanup_staged_files_in_dir(&cache_dir, &paths).await;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn request_delete_originals(
+    app: AppHandle,
+    uris: Vec<String>,
+) -> Result<DeleteOriginalsResult, String> {
+    android_bridge::request_delete_originals(&app, uris).await
 }
 
 #[tauri::command]

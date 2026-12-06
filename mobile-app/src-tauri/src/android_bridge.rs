@@ -23,6 +23,8 @@ pub struct StagedFile {
     pub name: String,
     pub mime: String,
     pub size: u64,
+    #[serde(alias = "sourceUri")]
+    pub source_uri: Option<String>,
 }
 
 /// Inbound payload delivered by `ACTION_SEND` / `ACTION_SEND_MULTIPLE`.
@@ -41,10 +43,35 @@ pub struct ShareOutResult {
     pub shared: bool,
 }
 
+/// Result returned by `save_items_to_gallery`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaveToGalleryResult {
+    pub saved: usize,
+    pub failed: usize,
+}
+
+pub type GallerySaveResult = SaveToGalleryResult;
+
+/// Result returned by `request_delete_originals`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeleteOriginalsResult {
+    pub deleted: usize,
+    pub cancelled: bool,
+    pub skipped: usize,
+}
+
 #[cfg(target_os = "android")]
 #[derive(Serialize)]
 struct ShareFilesArgs {
     paths: Vec<String>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Serialize)]
+struct RequestDeleteOriginalsArgs {
+    uris: Vec<String>,
 }
 
 #[cfg(target_os = "android")]
@@ -241,6 +268,90 @@ pub async fn consume_pending_inbound<R: Runtime>(
     Ok(merge_inbound_payloads(batches))
 }
 
+/// Save downloaded files from `shared_out/` into the device's system gallery (`Pictures/Eagle Sync`).
+pub async fn save_to_gallery<R: Runtime>(
+    app: &AppHandle<R>,
+    paths: Vec<String>,
+) -> Result<SaveToGalleryResult, String> {
+    if paths.is_empty() {
+        return Ok(SaveToGalleryResult {
+            saved: 0,
+            failed: 0,
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app.state::<ShareBridgeHandle<R>>();
+        let resp: SaveToGalleryResult = bridge
+            .0
+            .run_mobile_plugin_async("saveToGallery", ShareFilesArgs { paths })
+            .await
+            .map_err(|e| format!("Android saveToGallery failed: {}", e))?;
+        return Ok(resp);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(SaveToGalleryResult {
+            saved: paths.len(),
+            failed: 0,
+        })
+    }
+}
+
+pub fn partition_content_uris(uris: Vec<String>) -> (Vec<String>, usize) {
+    let total = uris.len();
+    let valid: Vec<String> = uris
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("content://"))
+        .collect();
+    let skipped = total.saturating_sub(valid.len());
+    (valid, skipped)
+}
+
+/// Prompt Android `MediaStore.createDeleteRequest` for staged originals with valid `content://` URIs.
+pub async fn request_delete_originals<R: Runtime>(
+    app: &AppHandle<R>,
+    uris: Vec<String>,
+) -> Result<DeleteOriginalsResult, String> {
+    let (valid_uris, invalid_skipped) = partition_content_uris(uris);
+    if valid_uris.is_empty() {
+        return Ok(DeleteOriginalsResult {
+            deleted: 0,
+            cancelled: false,
+            skipped: invalid_skipped,
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app.state::<ShareBridgeHandle<R>>();
+        let mut resp: DeleteOriginalsResult = bridge
+            .0
+            .run_mobile_plugin_async(
+                "requestDeleteOriginals",
+                RequestDeleteOriginalsArgs { uris: valid_uris },
+            )
+            .await
+            .map_err(|e| format!("Android requestDeleteOriginals failed: {}", e))?;
+        resp.skipped = resp.skipped.saturating_add(invalid_skipped);
+        return Ok(resp);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(DeleteOriginalsResult {
+            deleted: 0,
+            cancelled: false,
+            skipped: valid_uris.len().saturating_add(invalid_skipped),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +365,7 @@ mod tests {
                     name: "a.png".to_string(),
                     mime: "image/png".to_string(),
                     size: 123,
+                    source_uri: Some("content://media/external/images/media/42".to_string()),
                 }],
                 text: None,
                 website: Some("https://example.com".to_string()),
@@ -267,8 +379,33 @@ mod tests {
         .unwrap();
 
         assert_eq!(merged.files.len(), 1);
+        assert_eq!(
+            merged.files[0].source_uri.as_deref(),
+            Some("content://media/external/images/media/42")
+        );
         assert_eq!(merged.website.as_deref(), Some("https://example.com"));
         assert_eq!(merged.text.as_deref(), Some("note"));
         assert!(merge_inbound_payloads(vec![]).is_none());
+    }
+
+    #[test]
+    fn staged_file_deserializes_source_uri_aliases_and_partitions_uris() {
+        let snake: StagedFile = serde_json::from_str(
+            r#"{"path":"/a.jpg","name":"a.jpg","mime":"image/jpeg","size":10,"source_uri":"content://media/1"}"#,
+        )
+        .unwrap();
+        let camel: StagedFile = serde_json::from_str(
+            r#"{"path":"/a.jpg","name":"a.jpg","mime":"image/jpeg","size":10,"sourceUri":"content://media/1"}"#,
+        )
+        .unwrap();
+        assert_eq!(snake, camel);
+
+        let (valid, skipped) = partition_content_uris(vec![
+            "content://media/external/images/media/1".to_string(),
+            "file:///sdcard/a.jpg".to_string(),
+            "".to_string(),
+        ]);
+        assert_eq!(valid, vec!["content://media/external/images/media/1"]);
+        assert_eq!(skipped, 2);
     }
 }

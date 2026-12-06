@@ -71,6 +71,10 @@ function createTempLibraryFixture(baseDir) {
       isDeleted: false,
       url: 'https://example.com/item1',
       annotation: '设计参考备注',
+      palettes: [
+        { color: [240, 40, 40], ratio: 0.65 },
+        { color: [20, 20, 20], ratio: 0.35 }
+      ],
       width: 1200,
       height: 800,
       star: 5
@@ -103,6 +107,10 @@ function createTempLibraryFixture(baseDir) {
       isDeleted: false,
       url: '',
       annotation: 'Unfiled sample',
+      palettes: [
+        { color: [30, 130, 245], ratio: 48.27 },
+        { color: [250, 250, 250], ratio: 51.73 }
+      ],
       width: 640,
       height: 480,
       star: 3
@@ -143,13 +151,47 @@ function createTempLibraryFixture(baseDir) {
     item1ThumbBytes,
     item1FileBytes,
     item2Id,
+    item2FileBytes,
     item3Id
   };
 }
 
 function createMockEagleApi(libraryDir) {
   const importRecords = [];
+  const bookmarkRecords = [];
   const savedItems = new Map();
+  let nextSeq = 1;
+  let throwOnAddBookmark = false;
+
+  const seedItem = (id, init) => {
+    savedItems.set(id, {
+      id,
+      star: init.star ?? 0,
+      folders: [...(init.folders || [])],
+      tags: [...(init.tags || [])],
+      annotation: init.annotation || '',
+      url: init.url || '',
+      saveCount: 0,
+      async save() {
+        this.saveCount += 1;
+      }
+    });
+  };
+
+  seedItem('ITEM001', {
+    star: 5,
+    folders: ['f-1'],
+    tags: ['UI', '中文标签'],
+    annotation: '设计参考备注',
+    url: 'https://example.com/item1'
+  });
+  seedItem('ITEM002', {
+    star: 3,
+    folders: [],
+    tags: ['Design'],
+    annotation: 'Unfiled sample',
+    url: ''
+  });
 
   const folders = [
     {
@@ -197,7 +239,7 @@ function createMockEagleApi(libraryDir) {
       async addFromPath(tempPath, options) {
         const existsAtImport = fs.existsSync(tempPath);
         const bytesAtImport = existsAtImport ? fs.readFileSync(tempPath) : null;
-        const itemId = 'IMPORTED_ITEM_001';
+        const itemId = `IMPORTED_ITEM_${String(nextSeq++).padStart(3, '0')}`;
         const record = {
           itemId,
           tempPath,
@@ -215,7 +257,36 @@ function createMockEagleApi(libraryDir) {
           tags: options?.tags || [],
           annotation: options?.annotation || '',
           url: options?.website || '',
+          saveCount: 0,
           async save() {
+            this.saveCount += 1;
+            record.savedStar = this.star;
+          }
+        });
+        return itemId;
+      },
+      async addBookmark(url, options) {
+        if (throwOnAddBookmark) {
+          throw new Error('Simulated addBookmark unavailable');
+        }
+        const itemId = `BOOKMARK_ITEM_${String(nextSeq++).padStart(3, '0')}`;
+        const record = {
+          itemId,
+          url,
+          options: JSON.parse(JSON.stringify(options || {})),
+          savedStar: null
+        };
+        bookmarkRecords.push(record);
+        savedItems.set(itemId, {
+          id: itemId,
+          star: 0,
+          folders: options?.folders || [],
+          tags: options?.tags || [],
+          annotation: options?.annotation || '',
+          url,
+          saveCount: 0,
+          async save() {
+            this.saveCount += 1;
             record.savedStar = this.star;
           }
         });
@@ -227,7 +298,15 @@ function createMockEagleApi(libraryDir) {
     }
   };
 
-  return { eagleApi, importRecords };
+  return {
+    eagleApi,
+    importRecords,
+    bookmarkRecords,
+    savedItems,
+    setThrowOnAddBookmark: (val) => {
+      throwOnAddBookmark = Boolean(val);
+    }
+  };
 }
 
 function spawnEngine({ bridgePort, bridgeToken, configDir, requestedPort = 0 }) {
@@ -319,7 +398,8 @@ async function run() {
   fs.mkdirSync(configDir, { recursive: true });
 
   const fixture = createTempLibraryFixture(tempRoot);
-  const { eagleApi, importRecords } = createMockEagleApi(fixture.libraryDir);
+  const { eagleApi, importRecords, bookmarkRecords, savedItems, setThrowOnAddBookmark } =
+    createMockEagleApi(fixture.libraryDir);
   const bridgeToken = crypto.randomBytes(16).toString('hex');
 
   const importLogs = [];
@@ -619,6 +699,253 @@ async function run() {
       '5',
       'Verified /v2/items (skip isDeleted, q/folder/tag/unfiled/pagination), /thumb (Cache-Control), /file (206 Range bytes=0-4)'
     );
+
+    // 5b. Test v1.2.0 query params (?star=&min_star=&ext=&sort=&color=), ItemSummary v1.2.0 fields, and /v2/items/check-duplicates
+    assert.equal(allItems.items[0].annotation, '设计参考备注');
+    assert.equal(allItems.items[0].url, 'https://example.com/item1');
+    assert.equal(allItems.items[0].palettes.length, 2);
+    assert.equal(allItems.items[0].palettes[0].ratio_permille, 650);
+
+    const emptyParamsRes = await fetch(
+      `${baseUrl}/v2/items?star=&min_star=&ext=&sort=&color=&tolerance=`,
+      { headers: { 'X-Auth-Token': authToken } }
+    );
+    assert.equal(emptyParamsRes.status, 200, 'Empty query params must not fail deserialization');
+    assert.equal((await emptyParamsRes.json()).total, 2);
+
+    const starRes = await (
+      await fetch(`${baseUrl}/v2/items?star=5`, {
+        headers: { 'X-Auth-Token': authToken }
+      })
+    ).json();
+    assert.equal(starRes.total, 1);
+    assert.equal(starRes.items[0].id, fixture.item1Id);
+
+    const minStarRes = await (
+      await fetch(`${baseUrl}/v2/items?min_star=3&sort=mtime_asc`, {
+        headers: { 'X-Auth-Token': authToken }
+      })
+    ).json();
+    assert.equal(minStarRes.total, 2);
+    assert.equal(minStarRes.items[0].id, fixture.item2Id);
+    assert.equal(minStarRes.items[1].id, fixture.item1Id);
+
+    const extSortRes = await (
+      await fetch(`${baseUrl}/v2/items?ext=jpg,webp&sort=size_desc`, {
+        headers: { 'X-Auth-Token': authToken }
+      })
+    ).json();
+    assert.equal(extSortRes.total, 1);
+    assert.equal(extSortRes.items[0].id, fixture.item2Id);
+
+    const colorRes = await (
+      await fetch(`${baseUrl}/v2/items?color=${encodeURIComponent('#EF2828')}&tolerance=80`, {
+        headers: { 'X-Auth-Token': authToken }
+      })
+    ).json();
+    assert.equal(colorRes.total, 1);
+    assert.equal(colorRes.items[0].id, fixture.item1Id);
+
+    const dupRes = await fetch(`${baseUrl}/v2/items/check-duplicates`, {
+      method: 'POST',
+      headers: {
+        'X-Auth-Token': authToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        candidates: [
+          {
+            client_id: 'cand-1',
+            filename: '灵感图集.PNG',
+            size: fixture.item1FileBytes.length
+          },
+          {
+            client_id: 'cand-2',
+            filename: '未归档素材.jpg',
+            size: 999999
+          }
+        ]
+      })
+    });
+    assert.equal(dupRes.status, 200);
+    const dupJson = await dupRes.json();
+    assert.equal(dupJson.matches.length, 1);
+    assert.equal(dupJson.matches[0].client_id, 'cand-1');
+    assert.equal(dupJson.matches[0].existing_item_id, fixture.item1Id);
+    logStep('5b', 'Verified v1.2.0 query filters (?star=&min_star=&ext=&sort=&color=) and /v2/items/check-duplicates');
+
+    // 5c. Test PATCH /v2/items/:id and POST /v2/items/batch-update + in-memory index sync
+    const patchUnauth = await fetch(`${baseUrl}/v2/items/${fixture.item2Id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ star: 4 })
+    });
+    assert.equal(patchUnauth.status, 401);
+
+    const patchBadFolder = await fetch(`${baseUrl}/v2/items/${fixture.item2Id}`, {
+      method: 'PATCH',
+      headers: {
+        'X-Auth-Token': authToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ folders: ['non-existent-folder'] })
+    });
+    assert.equal(patchBadFolder.status, 400);
+
+    const patchOk = await fetch(`${baseUrl}/v2/items/${fixture.item2Id}`, {
+      method: 'PATCH',
+      headers: {
+        'X-Auth-Token': authToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        folders: ['f-1'],
+        tags_add: ['MobileSynced'],
+        star: 4,
+        annotation: 'Updated via PATCH',
+        website: 'https://eagle.cool/item2'
+      })
+    });
+    assert.equal(patchOk.status, 200);
+    const patchJson = await patchOk.json();
+    assert.equal(patchJson.ok, true);
+    assert.deepEqual(patchJson.updated_ids, [fixture.item2Id]);
+    assert.equal(savedItems.get(fixture.item2Id).star, 4);
+    assert.equal(savedItems.get(fixture.item2Id).url, 'https://eagle.cool/item2');
+
+    await waitForCondition(
+      () =>
+        wsEvents.find(
+          (e) =>
+            e.type === 'item_updated' &&
+            Array.isArray(e.data?.item_ids) &&
+            e.data.item_ids.includes(fixture.item2Id)
+        ),
+      { label: 'WsEvent::ItemUpdated (single)' }
+    );
+
+    const syncedAfterPatch = await (
+      await fetch(`${baseUrl}/v2/items?star=4&tag=MobileSynced&folder=f-1`, {
+        headers: { 'X-Auth-Token': authToken }
+      })
+    ).json();
+    assert.equal(syncedAfterPatch.total, 1, 'In-memory index must reflect PATCH immediately');
+    assert.equal(syncedAfterPatch.items[0].id, fixture.item2Id);
+    assert.equal(syncedAfterPatch.items[0].annotation, 'Updated via PATCH');
+    assert.equal(syncedAfterPatch.items[0].url, 'https://eagle.cool/item2');
+
+    const batchRes = await fetch(`${baseUrl}/v2/items/batch-update`, {
+      method: 'POST',
+      headers: {
+        'X-Auth-Token': authToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        item_ids: [fixture.item1Id, fixture.item2Id, 'MISSING_ITEM'],
+        tags_add: ['BatchTag'],
+        tags_remove: ['Design']
+      })
+    });
+    assert.equal(batchRes.status, 200);
+    const batchJson = await batchRes.json();
+    assert.equal(batchJson.ok, true);
+    assert.deepEqual(batchJson.updated_ids, [fixture.item1Id, fixture.item2Id]);
+    assert.deepEqual(batchJson.failed, ['MISSING_ITEM']);
+
+    const batchQuery = await (
+      await fetch(`${baseUrl}/v2/items?tag=BatchTag`, {
+        headers: { 'X-Auth-Token': authToken }
+      })
+    ).json();
+    assert.equal(batchQuery.total, 2, 'Batch update must sync both items in memory');
+    logStep('5c', 'Verified PATCH /v2/items/:id, POST /v2/items/batch-update, WsEvent::ItemUpdated, and in-memory index sync');
+
+    // 5d. Test POST /v2/note (bookmark via addBookmark, bookmark fallback via .url, and text-only .txt)
+    const bookmarkRes = await fetch(`${baseUrl}/v2/note`, {
+      method: 'POST',
+      headers: {
+        'X-Auth-Token': authToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        title: 'Eagle Docs',
+        website: 'https://eagle.cool/docs',
+        annotation: 'Official docs',
+        folders: ['f-1'],
+        tags: ['Docs'],
+        star: 5
+      })
+    });
+    assert.equal(bookmarkRes.status, 200);
+    const bookmarkJson = await bookmarkRes.json();
+    assert.equal(bookmarkJson.ok, true);
+    assert.equal(bookmarkJson.item_id, 'BOOKMARK_ITEM_002');
+    assert.equal(bookmarkRecords.length, 1);
+    assert.equal(bookmarkRecords[0].url, 'https://eagle.cool/docs');
+    assert.equal(bookmarkRecords[0].savedStar, 5);
+
+    await waitForCondition(
+      () => wsEvents.find((e) => e.type === 'import_success' && e.data?.task_id === bookmarkJson.task_id),
+      { label: 'WsEvent::ImportSuccess (bookmark)' }
+    );
+
+    // Fallback when addBookmark throws
+    setThrowOnAddBookmark(true);
+    const fallbackBookmarkRes = await fetch(`${baseUrl}/v2/note`, {
+      method: 'POST',
+      headers: {
+        'X-Auth-Token': authToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        title: 'Fallback Bookmark',
+        website: 'https://example.org/fallback',
+        annotation: 'Fallback note',
+        folders: ['f-1'],
+        tags: ['Fallback'],
+        star: 3
+      })
+    });
+    setThrowOnAddBookmark(false);
+    assert.equal(fallbackBookmarkRes.status, 200);
+    const fallbackJson = await fallbackBookmarkRes.json();
+    assert.equal(fallbackJson.ok, true);
+    const urlImport = importRecords[importRecords.length - 1];
+    assert.equal(urlImport.extAtImport.toLowerCase(), '.url');
+    assert.equal(urlImport.existsAtImport, true);
+    assert.equal(fs.existsSync(urlImport.tempPath), false, 'Temp .url file must be cleaned up');
+
+    // Text-only note
+    const textNoteRes = await fetch(`${baseUrl}/v2/note`, {
+      method: 'POST',
+      headers: {
+        'X-Auth-Token': authToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        title: '灵感笔记',
+        annotation: '纯文字灵感卡片内容',
+        folders: ['f-1-1'],
+        tags: ['Note'],
+        star: 4
+      })
+    });
+    assert.equal(textNoteRes.status, 200);
+    const textNoteJson = await textNoteRes.json();
+    assert.equal(textNoteJson.ok, true);
+    const txtImport = importRecords[importRecords.length - 1];
+    assert.equal(txtImport.extAtImport.toLowerCase(), '.txt');
+    assert.equal(txtImport.existsAtImport, true);
+    assert.match(txtImport.bytesAtImport.toString('utf8'), /纯文字灵感卡片内容/);
+    assert.equal(txtImport.savedStar, 4);
+    assert.equal(fs.existsSync(txtImport.tempPath), false, 'Temp .txt file must be cleaned up');
+
+    await waitForCondition(
+      () => wsEvents.find((e) => e.type === 'import_success' && e.data?.task_id === textNoteJson.task_id),
+      { label: 'WsEvent::ImportSuccess (text note)' }
+    );
+    assert.equal(importLogs.length, 4, '1 upload + 3 notes should all record onImportLog');
+    logStep('5d', 'Verified POST /v2/note (addBookmark, .url fallback, text-only .txt, WsEvent::ImportSuccess, cleanup)');
 
     // 6. Test zombie prevention: close stdin and assert clean exit (code 0) within 3 seconds
     if (ws && ws.readyState === WebSocket.OPEN) {

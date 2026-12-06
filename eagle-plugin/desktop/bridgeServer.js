@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
 const express = require('express');
 const cors = require('cors');
@@ -128,6 +129,20 @@ class BridgeServer {
     };
   }
 
+  _cleanTags(tags) {
+    return Array.isArray(tags)
+      ? [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))]
+      : [];
+  }
+
+  _sanitizeFilenameBase(name) {
+    return String(name || '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 64);
+  }
+
   async _validateFolderIds(folders) {
     const eagle = this._requireEagle();
     const normalizedFolders = Array.isArray(folders)
@@ -243,46 +258,261 @@ class BridgeServer {
 
   async updateItem(payload = {}) {
     const eagle = this._requireEagle();
-    const itemId = payload.item_id || payload.id;
-    if (!itemId) {
-      const err = new Error('Missing item_id');
+    const rawIds = [];
+    if (Array.isArray(payload.item_ids)) {
+      rawIds.push(...payload.item_ids);
+    }
+    if (payload.item_id) {
+      rawIds.push(payload.item_id);
+    } else if (payload.id) {
+      rawIds.push(payload.id);
+    }
+
+    const targetIds = [...new Set(rawIds.map((id) => String(id).trim()).filter(Boolean))];
+    if (targetIds.length === 0) {
+      const err = new Error('Missing item_id or item_ids');
       err.statusCode = 400;
       throw err;
     }
 
-    const item = await eagle.item.getById(String(itemId));
-    if (!item) {
-      const err = new Error(`Item "${itemId}" not found`);
-      err.code = 'ITEM_NOT_FOUND';
-      err.statusCode = 404;
+    const hasFolders = payload.folders !== undefined && payload.folders !== null;
+    const validatedFolders = hasFolders ? await this._validateFolderIds(payload.folders) : null;
+
+    const hasTagsReplace = payload.tags !== undefined && payload.tags !== null;
+    const replacedTags = hasTagsReplace ? this._cleanTags(payload.tags) : null;
+    const tagsAdd = Array.isArray(payload.tags_add) ? this._cleanTags(payload.tags_add) : [];
+    const tagsRemove = Array.isArray(payload.tags_remove)
+      ? new Set(this._cleanTags(payload.tags_remove))
+      : null;
+    const hasTagsDelta = tagsAdd.length > 0 || (tagsRemove && tagsRemove.size > 0);
+
+    const hasStar = payload.star !== undefined && payload.star !== null;
+    const parsedStar = hasStar ? Number.parseInt(payload.star, 10) : 0;
+    const clampedStar = hasStar
+      ? (Number.isFinite(parsedStar) ? Math.max(0, Math.min(5, parsedStar)) : 0)
+      : 0;
+
+    const hasAnnotation = payload.annotation !== undefined && payload.annotation !== null;
+    const rawWebsite = payload.website !== undefined ? payload.website : payload.url;
+    const hasWebsite = rawWebsite !== undefined && rawWebsite !== null;
+
+    const updatedIds = [];
+    const failed = [];
+    let lastError = null;
+    let missingCount = 0;
+
+    // Update sequentially so Eagle IndexedDB transactions do not contend.
+    for (const id of targetIds) {
+      try {
+        const item = await eagle.item.getById(id);
+        if (!item) {
+          failed.push(id);
+          missingCount += 1;
+          lastError = `Item "${id}" not found`;
+          continue;
+        }
+
+        if (hasFolders) {
+          item.folders = [...validatedFolders];
+        }
+
+        if (hasTagsReplace || hasTagsDelta) {
+          let nextTags = hasTagsReplace
+            ? [...replacedTags]
+            : this._cleanTags(Array.isArray(item.tags) ? item.tags : []);
+          if (tagsAdd.length > 0) {
+            const existingSet = new Set(nextTags);
+            for (const tag of tagsAdd) {
+              if (!existingSet.has(tag)) {
+                existingSet.add(tag);
+                nextTags.push(tag);
+              }
+            }
+          }
+          if (tagsRemove && tagsRemove.size > 0) {
+            nextTags = nextTags.filter((tag) => !tagsRemove.has(tag));
+          }
+          item.tags = nextTags;
+        }
+
+        if (hasStar) {
+          item.star = clampedStar;
+        }
+
+        if (hasAnnotation) {
+          item.annotation = String(payload.annotation);
+        }
+
+        if (hasWebsite) {
+          item.url = String(rawWebsite);
+        }
+
+        await item.save();
+        updatedIds.push(id);
+      } catch (err) {
+        failed.push(id);
+        lastError = err?.message || String(err);
+      }
+    }
+
+    if (targetIds.length === 1 && updatedIds.length === 0) {
+      const err = new Error(lastError || `Item "${targetIds[0]}" not found`);
+      err.code = missingCount === 1 ? 'ITEM_NOT_FOUND' : 'UPDATE_FAILED';
+      err.statusCode = missingCount === 1 ? 404 : 500;
+      err.failed = failed;
       throw err;
     }
 
-    if (payload.folders !== undefined && payload.folders !== null) {
-      item.folders = await this._validateFolderIds(payload.folders);
+    return {
+      ok: updatedIds.length > 0,
+      updated_ids: updatedIds,
+      failed,
+      error: failed.length > 0 ? (lastError || 'Some items failed to update') : null
+    };
+  }
+
+  async createNote(payload = {}) {
+    const eagle = this._requireEagle();
+    const rawTitle =
+      payload.title !== undefined && payload.title !== null ? String(payload.title).trim() : '';
+    const rawWebsite = payload.website !== undefined ? payload.website : payload.url;
+    const website =
+      rawWebsite !== undefined && rawWebsite !== null ? String(rawWebsite).trim() : '';
+    const annotation =
+      payload.annotation !== undefined && payload.annotation !== null
+        ? String(payload.annotation).trim()
+        : '';
+
+    if (!rawTitle && !website && !annotation) {
+      const err = new Error('Note requires title, website, or annotation');
+      err.statusCode = 400;
+      throw err;
     }
 
-    if (payload.tags !== undefined && payload.tags !== null) {
-      item.tags = Array.isArray(payload.tags)
-        ? [...new Set(payload.tags.map((t) => String(t).trim()).filter(Boolean))]
-        : [];
+    const folders = await this._validateFolderIds(payload.folders || []);
+    const tags = this._cleanTags(payload.tags);
+    const parsedStar = Number.parseInt(payload.star ?? 0, 10);
+    const clampedStar = Number.isFinite(parsedStar) ? Math.max(0, Math.min(5, parsedStar)) : 0;
+
+    const isHttpUrl = /^https?:\/\/\S+/i.test(website);
+    let noteName = rawTitle;
+    if (!noteName && isHttpUrl) {
+      try {
+        noteName = new URL(website).hostname || website;
+      } catch {
+        noteName = website;
+      }
+    }
+    if (!noteName) {
+      const firstLine =
+        annotation
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .find(Boolean) || '';
+      noteName = firstLine.slice(0, 48) || 'Quick Note';
     }
 
-    if (payload.star !== undefined && payload.star !== null) {
-      const parsedStar = Number.parseInt(payload.star, 10);
-      item.star = Number.isFinite(parsedStar) ? Math.max(0, Math.min(5, parsedStar)) : 0;
+    let itemId = null;
+    let displayFilename = noteName;
+
+    if (isHttpUrl) {
+      const bookmarkOpts = {
+        name: noteName,
+        tags,
+        folders
+      };
+      if (annotation) {
+        bookmarkOpts.annotation = annotation;
+      }
+
+      if (typeof eagle.item?.addBookmark === 'function') {
+        try {
+          itemId = await eagle.item.addBookmark(website, bookmarkOpts);
+        } catch {
+          itemId = null;
+        }
+      }
+
+      if (!itemId) {
+        const base = this._sanitizeFilenameBase(noteName) || 'bookmark';
+        const tempUrlPath = path.join(
+          os.tmpdir(),
+          `${base}-${crypto.randomUUID().slice(0, 8)}.url`
+        );
+        const urlBody = `[InternetShortcut]\r\nURL=${website}\r\n`;
+        fs.writeFileSync(tempUrlPath, urlBody, 'utf8');
+        try {
+          itemId = await eagle.item.addFromPath(tempUrlPath, {
+            ...bookmarkOpts,
+            website
+          });
+        } catch {
+          const tempTxtPath = path.join(
+            os.tmpdir(),
+            `${base}-${crypto.randomUUID().slice(0, 8)}.txt`
+          );
+          const txtBody = [rawTitle, website, annotation].filter(Boolean).join('\n\n');
+          fs.writeFileSync(tempTxtPath, txtBody, 'utf8');
+          try {
+            itemId = await eagle.item.addFromPath(tempTxtPath, {
+              ...bookmarkOpts,
+              website
+            });
+          } finally {
+            try {
+              fs.unlinkSync(tempTxtPath);
+            } catch {
+              // ignore
+            }
+          }
+        } finally {
+          try {
+            fs.unlinkSync(tempUrlPath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } else {
+      const base = this._sanitizeFilenameBase(noteName) || 'note';
+      const tempTxtPath = path.join(
+        os.tmpdir(),
+        `${base}-${crypto.randomUUID().slice(0, 8)}.txt`
+      );
+      const txtBody = [rawTitle, website, annotation].filter(Boolean).join('\n\n');
+      fs.writeFileSync(tempTxtPath, txtBody, 'utf8');
+      displayFilename = `${noteName}.txt`;
+      try {
+        const addOpts = {
+          name: noteName,
+          tags,
+          folders
+        };
+        if (annotation) addOpts.annotation = annotation;
+        if (website) addOpts.website = website;
+        itemId = await eagle.item.addFromPath(tempTxtPath, addOpts);
+      } finally {
+        try {
+          fs.unlinkSync(tempTxtPath);
+        } catch {
+          // ignore
+        }
+      }
     }
 
-    if (payload.annotation !== undefined && payload.annotation !== null) {
-      item.annotation = String(payload.annotation);
+    if (!itemId) {
+      throw new Error('Eagle failed to create note item');
     }
 
-    if (payload.website !== undefined && payload.website !== null) {
-      item.url = String(payload.website);
+    if (clampedStar > 0) {
+      const item = await eagle.item.getById(String(itemId));
+      if (item) {
+        item.star = clampedStar;
+        await item.save();
+      }
     }
 
-    await item.save();
-    return String(itemId);
+    return { itemId: String(itemId), displayFilename };
   }
 
   _buildApp() {
@@ -332,12 +562,40 @@ class BridgeServer {
 
     app.post('/internal/item/update', auth, async (req, res) => {
       try {
-        const itemId = await this.updateItem(req.body || {});
-        res.json({ ok: true, item_id: itemId });
+        const result = await this.updateItem(req.body || {});
+        res.json(result);
       } catch (err) {
         res.status(err.statusCode || 500).json({
           ok: false,
+          updated_ids: [],
+          failed: Array.isArray(err.failed) ? err.failed : [],
           error: err.message || 'Update failed'
+        });
+      }
+    });
+
+    app.post('/internal/note', auth, async (req, res) => {
+      const body = req.body || {};
+      const fallbackName = body.title || body.website || 'Note';
+      try {
+        const { itemId, displayFilename } = await this.createNote(body);
+        this.onImportLog({
+          filename: displayFilename || fallbackName,
+          item_id: itemId,
+          status: 'success',
+          timestamp: Date.now()
+        });
+        res.json({ ok: true, item_id: itemId });
+      } catch (err) {
+        this.onImportLog({
+          filename: fallbackName,
+          status: 'error',
+          error: err.message || String(err),
+          timestamp: Date.now()
+        });
+        res.status(err.statusCode || 500).json({
+          ok: false,
+          error: err.message || 'Create note failed'
         });
       }
     });

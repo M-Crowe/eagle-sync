@@ -70,6 +70,14 @@ pub struct LibraryMeta {
     pub tags: Vec<TagItem>,
 }
 
+/// Dominant palette color extracted by Eagle, with coverage expressed in permille (`0..=1000`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaletteColor {
+    pub color: [u8; 3],
+    pub ratio_permille: u16,
+}
+
 /// Lightweight item representation for paginated library browsing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +93,9 @@ pub struct ItemSummary {
     pub folders: Vec<String>,
     pub has_thumbnail: bool,
     pub mtime: i64,
+    pub annotation: String,
+    pub url: String,
+    pub palettes: Vec<PaletteColor>,
 }
 
 /// Paginated item query response.
@@ -125,16 +136,114 @@ pub struct InternalImportResponse {
     pub error: Option<String>,
 }
 
+/// Request body for single-item `PATCH /v2/items/:id` updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateItemRequest {
+    pub folders: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub tags_add: Option<Vec<String>>,
+    pub tags_remove: Option<Vec<String>>,
+    pub star: Option<u8>,
+    pub annotation: Option<String>,
+    #[serde(alias = "url")]
+    pub website: Option<String>,
+}
+
+/// Request body for `POST /v2/items/batch-update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatchUpdateItemsRequest {
+    pub item_ids: Vec<String>,
+    pub folders: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub tags_add: Option<Vec<String>>,
+    pub tags_remove: Option<Vec<String>>,
+    pub star: Option<u8>,
+    pub annotation: Option<String>,
+    #[serde(alias = "url")]
+    pub website: Option<String>,
+}
+
 /// Internal bridge request body for `POST /internal/item/update`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InternalUpdateItemRequest {
     pub item_id: String,
+    pub item_ids: Vec<String>,
     pub folders: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
+    pub tags_add: Option<Vec<String>>,
+    pub tags_remove: Option<Vec<String>>,
     pub star: Option<u8>,
     pub annotation: Option<String>,
+    #[serde(alias = "url")]
     pub website: Option<String>,
+}
+
+/// Response body for `PATCH /v2/items/:id`, `POST /v2/items/batch-update`, and `POST /internal/item/update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateItemResponse {
+    pub ok: bool,
+    pub updated_ids: Vec<String>,
+    pub failed: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Request body for `POST /v2/note` and `POST /internal/note` (bookmark or text-only note).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreateNoteRequest {
+    pub title: Option<String>,
+    #[serde(alias = "url")]
+    pub website: Option<String>,
+    pub annotation: String,
+    pub folders: Vec<String>,
+    pub tags: Vec<String>,
+    pub star: u8,
+}
+
+/// Response body for `POST /v2/note`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreateNoteResponse {
+    pub ok: bool,
+    pub task_id: String,
+    pub item_id: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Candidate file metadata sent by a client to check for existing library duplicates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuplicateCandidate {
+    pub client_id: String,
+    pub filename: String,
+    pub size: u64,
+}
+
+/// Matched duplicate entry found in the active library index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuplicateMatch {
+    pub client_id: String,
+    pub existing_item_id: String,
+    pub existing_name: String,
+}
+
+/// Request body for `POST /v2/items/check-duplicates`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuplicateCheckRequest {
+    pub candidates: Vec<DuplicateCandidate>,
+}
+
+/// Response body for `POST /v2/items/check-duplicates`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuplicateCheckResponse {
+    pub matches: Vec<DuplicateMatch>,
 }
 
 /// Real-time WebSocket event pushed over `/v2/ws`.
@@ -159,6 +268,9 @@ pub enum WsEvent {
         task_id: String,
         filename: String,
         error: String,
+    },
+    ItemUpdated {
+        item_ids: Vec<String>,
     },
     Ping,
     Pong,
@@ -247,8 +359,11 @@ mod tests {
     fn internal_and_paged_contracts_roundtrip() {
         let req = InternalUpdateItemRequest {
             item_id: "item-1".to_string(),
+            item_ids: vec!["item-1".to_string(), "item-2".to_string()],
             folders: Some(vec!["f-1".to_string()]),
             tags: None,
+            tags_add: Some(vec!["NewTag".to_string()]),
+            tags_remove: Some(vec!["OldTag".to_string()]),
             star: Some(4),
             annotation: None,
             website: Some("https://eagle.cool".to_string()),
@@ -274,10 +389,109 @@ mod tests {
                 folders: vec!["f-1".to_string()],
                 has_thumbnail: true,
                 mtime: 1700000000,
+                annotation: "note".to_string(),
+                url: "https://eagle.cool".to_string(),
+                palettes: vec![PaletteColor {
+                    color: [255, 128, 0],
+                    ratio_permille: 420,
+                }],
             }],
         };
         let paged_json = serde_json::to_string(&paged).unwrap();
         let paged_back: PagedItemsResponse = serde_json::from_str(&paged_json).unwrap();
         assert_eq!(paged_back, paged);
+    }
+
+    #[test]
+    fn v120_contracts_defaults_and_roundtrip() {
+        // Legacy ItemSummary JSON without annotation/url/palettes must still deserialize cleanly.
+        let legacy_summary: ItemSummary =
+            serde_json::from_str(r#"{"id":"legacy-1","name":"old","ext":"jpg"}"#).unwrap();
+        assert_eq!(legacy_summary.id, "legacy-1");
+        assert_eq!(legacy_summary.annotation, "");
+        assert_eq!(legacy_summary.url, "");
+        assert!(legacy_summary.palettes.is_empty());
+
+        let batch = BatchUpdateItemsRequest {
+            item_ids: vec!["a".to_string(), "b".to_string()],
+            folders: Some(vec!["f-1".to_string()]),
+            tags: None,
+            tags_add: Some(vec!["UI".to_string()]),
+            tags_remove: Some(vec!["Temp".to_string()]),
+            star: Some(5),
+            annotation: Some("updated".to_string()),
+            website: Some("https://example.com".to_string()),
+        };
+        let batch_back: BatchUpdateItemsRequest =
+            serde_json::from_str(&serde_json::to_string(&batch).unwrap()).unwrap();
+        assert_eq!(batch_back, batch);
+
+        let update_resp = UpdateItemResponse {
+            ok: true,
+            updated_ids: vec!["a".to_string()],
+            failed: vec!["b".to_string()],
+            error: Some("b not found".to_string()),
+        };
+        let update_resp_back: UpdateItemResponse =
+            serde_json::from_str(&serde_json::to_string(&update_resp).unwrap()).unwrap();
+        assert_eq!(update_resp_back, update_resp);
+
+        let note_req = CreateNoteRequest {
+            title: Some("Ref link".to_string()),
+            website: Some("https://example.com".to_string()),
+            annotation: "Great UI inspiration".to_string(),
+            folders: vec!["f-1".to_string()],
+            tags: vec!["Bookmark".to_string()],
+            star: 4,
+        };
+        let note_req_back: CreateNoteRequest =
+            serde_json::from_str(&serde_json::to_string(&note_req).unwrap()).unwrap();
+        assert_eq!(note_req_back, note_req);
+
+        let note_resp = CreateNoteResponse {
+            ok: true,
+            task_id: "task-1".to_string(),
+            item_id: Some("item-99".to_string()),
+            error: None,
+        };
+        let note_resp_back: CreateNoteResponse =
+            serde_json::from_str(&serde_json::to_string(&note_resp).unwrap()).unwrap();
+        assert_eq!(note_resp_back, note_resp);
+
+        let dup_req = DuplicateCheckRequest {
+            candidates: vec![DuplicateCandidate {
+                client_id: "c-1".to_string(),
+                filename: "photo.png".to_string(),
+                size: 12345,
+            }],
+        };
+        let dup_req_back: DuplicateCheckRequest =
+            serde_json::from_str(&serde_json::to_string(&dup_req).unwrap()).unwrap();
+        assert_eq!(dup_req_back, dup_req);
+
+        let dup_resp = DuplicateCheckResponse {
+            matches: vec![DuplicateMatch {
+                client_id: "c-1".to_string(),
+                existing_item_id: "item-1".to_string(),
+                existing_name: "photo".to_string(),
+            }],
+        };
+        let dup_resp_back: DuplicateCheckResponse =
+            serde_json::from_str(&serde_json::to_string(&dup_resp).unwrap()).unwrap();
+        assert_eq!(dup_resp_back, dup_resp);
+
+        let evt = WsEvent::ItemUpdated {
+            item_ids: vec!["item-1".to_string(), "item-2".to_string()],
+        };
+        let evt_val = serde_json::to_value(&evt).unwrap();
+        assert_eq!(
+            evt_val,
+            serde_json::json!({
+                "type": "item_updated",
+                "data": { "item_ids": ["item-1", "item-2"] }
+            })
+        );
+        let evt_back: WsEvent = serde_json::from_value(evt_val).unwrap();
+        assert_eq!(evt_back, evt);
     }
 }

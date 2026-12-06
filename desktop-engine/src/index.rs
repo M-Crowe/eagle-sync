@@ -1,6 +1,9 @@
-use core_protocol::{ItemSummary, PagedItemsResponse};
+use core_protocol::{
+    DuplicateCandidate, DuplicateMatch, InternalUpdateItemRequest, ItemSummary, PagedItemsResponse,
+    PaletteColor,
+};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,10 +11,13 @@ const IMAGE_FALLBACK_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif",
 ];
 
+const DEFAULT_COLOR_TOLERANCE: f64 = 100.0;
+
 #[derive(Debug, Clone)]
 pub struct IndexedItem {
     pub summary: ItemSummary,
     pub annotation_lower: String,
+    pub url_lower: String,
     pub name_lower: String,
     pub ext_lower: String,
     pub tags_lower: Vec<String>,
@@ -24,6 +30,16 @@ pub struct LibraryIndex {
     /// Sorted newest-first (`mtime` descending) for fast pagination.
     items: Vec<IndexedItem>,
     by_id: HashMap<String, usize>,
+    /// O(1) duplicate lookup keyed by `(stem_lower, ext_lower, size)`.
+    dedup_map: HashMap<(String, String, u64), usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawPaletteJson {
+    color: Option<[u8; 3]>,
+    ratio: Option<f64>,
+    ratio_permille: Option<u16>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -39,6 +55,8 @@ struct RawMetadataJson {
     tags: Vec<String>,
     folders: Vec<String>,
     annotation: String,
+    url: String,
+    palettes: Vec<RawPaletteJson>,
     mtime: i64,
     #[serde(rename = "modificationTime")]
     modification_time: i64,
@@ -55,8 +73,37 @@ pub struct ItemQuery {
     pub folder: Option<String>,
     pub tag: Option<String>,
     pub unfiled: bool,
+    pub star: Option<u8>,
+    pub min_star: Option<u8>,
+    pub ext: Option<String>,
+    pub sort: Option<String>,
+    pub color: Option<String>,
+    pub tolerance: Option<f64>,
     pub page: usize,
     pub limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    MtimeDesc,
+    MtimeAsc,
+    SizeDesc,
+    StarDesc,
+    ColorAsc,
+}
+
+impl SortMode {
+    fn parse(raw: Option<&str>, has_color: bool) -> Self {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) if s.eq_ignore_ascii_case("mtime_asc") => Self::MtimeAsc,
+            Some(s) if s.eq_ignore_ascii_case("size_desc") => Self::SizeDesc,
+            Some(s) if s.eq_ignore_ascii_case("star_desc") => Self::StarDesc,
+            Some(s) if s.eq_ignore_ascii_case("color_asc") => Self::ColorAsc,
+            Some(s) if s.eq_ignore_ascii_case("mtime_desc") => Self::MtimeDesc,
+            _ if has_color => Self::ColorAsc,
+            _ => Self::MtimeDesc,
+        }
+    }
 }
 
 impl LibraryIndex {
@@ -102,15 +149,119 @@ impl LibraryIndex {
         });
 
         let mut by_id = HashMap::with_capacity(items.len());
+        let mut dedup_map = HashMap::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             by_id.insert(item.summary.id.clone(), idx);
+            let stem_lower = derive_stem_lower(&item.summary.name, &item.ext_lower);
+            if !stem_lower.is_empty() {
+                dedup_map
+                    .entry((stem_lower, item.ext_lower.clone(), item.summary.size))
+                    .or_insert(idx);
+            }
         }
 
-        Self { items, by_id }
+        Self {
+            items,
+            by_id,
+            dedup_map,
+        }
     }
 
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    pub fn check_duplicates(&self, candidates: &[DuplicateCandidate]) -> Vec<DuplicateMatch> {
+        let mut matches = Vec::new();
+        for candidate in candidates {
+            let (stem_lower, ext_lower) = split_filename_stem_ext(&candidate.filename);
+            if stem_lower.is_empty() {
+                continue;
+            }
+            if let Some(&idx) = self
+                .dedup_map
+                .get(&(stem_lower, ext_lower, candidate.size))
+            {
+                let item = &self.items[idx];
+                matches.push(DuplicateMatch {
+                    client_id: candidate.client_id.clone(),
+                    existing_item_id: item.summary.id.clone(),
+                    existing_name: item.summary.name.clone(),
+                });
+            }
+        }
+        matches
+    }
+
+    /// Synchronize in-memory metadata for items modified via `/internal/item/update` without full rescan.
+    pub fn apply_item_update(
+        &mut self,
+        item_ids: &[String],
+        req: &InternalUpdateItemRequest,
+    ) -> Vec<String> {
+        let folders_normalized = req.folders.as_ref().map(|f| clean_unique_strings(f));
+        let tags_replaced = req.tags.as_ref().map(|t| clean_unique_strings(t));
+        let tags_add = req
+            .tags_add
+            .as_ref()
+            .map(|t| clean_unique_strings(t))
+            .unwrap_or_default();
+        let tags_remove: HashSet<String> = req
+            .tags_remove
+            .as_ref()
+            .map(|t| clean_unique_strings(t).into_iter().collect())
+            .unwrap_or_default();
+        let has_tags_change =
+            tags_replaced.is_some() || !tags_add.is_empty() || !tags_remove.is_empty();
+
+        let mut updated = Vec::new();
+        for id in item_ids {
+            let Some(&idx) = self.by_id.get(id) else {
+                continue;
+            };
+            let item = &mut self.items[idx];
+
+            if let Some(ref folders) = folders_normalized {
+                item.summary.folders = folders.clone();
+            }
+
+            if has_tags_change {
+                let mut next_tags = match tags_replaced {
+                    Some(ref replaced) => replaced.clone(),
+                    None => clean_unique_strings(&item.summary.tags),
+                };
+                if !tags_add.is_empty() {
+                    let mut existing: HashSet<String> = next_tags.iter().cloned().collect();
+                    for tag in &tags_add {
+                        if existing.insert(tag.clone()) {
+                            next_tags.push(tag.clone());
+                        }
+                    }
+                }
+                if !tags_remove.is_empty() {
+                    next_tags.retain(|t| !tags_remove.contains(t));
+                }
+                item.tags_lower = next_tags.iter().map(|t| t.to_lowercase()).collect();
+                item.summary.tags = next_tags;
+            }
+
+            if let Some(star) = req.star {
+                item.summary.star = star.min(5);
+            }
+
+            if let Some(ref annotation) = req.annotation {
+                item.summary.annotation = annotation.clone();
+                item.annotation_lower = annotation.to_lowercase();
+            }
+
+            if let Some(ref website) = req.website {
+                item.summary.url = website.clone();
+                item.url_lower = website.to_lowercase();
+            }
+
+            updated.push(id.clone());
+        }
+        updated
     }
 
     pub fn query(&self, params: &ItemQuery) -> PagedItemsResponse {
@@ -130,56 +281,168 @@ impl LibraryIndex {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let ext_filters: Vec<String> = params
+            .ext
+            .as_deref()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
+        let color_raw = params
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_color = match color_raw {
+            Some(hex) => match parse_hex_color(hex) {
+                Some(rgb) => Some(rgb),
+                None => {
+                    // Non-empty invalid color yields an empty page cleanly.
+                    let page = params.page.max(1);
+                    let limit = params.limit.clamp(1, 200);
+                    return PagedItemsResponse {
+                        total: 0,
+                        page,
+                        limit,
+                        has_more: false,
+                        items: Vec::new(),
+                    };
+                }
+            },
+            None => None,
+        };
+        let tolerance = params
+            .tolerance
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .unwrap_or(DEFAULT_COLOR_TOLERANCE)
+            .clamp(0.0, 765.0);
+
+        let sort_mode = SortMode::parse(params.sort.as_deref(), target_color.is_some());
         let page = params.page.max(1);
         let limit = params.limit.clamp(1, 200);
         let offset = (page - 1) * limit;
 
-        let mut matched: Vec<ItemSummary> = Vec::new();
-        let mut total = 0usize;
-
-        for item in &self.items {
-            if params.unfiled && !item.summary.folders.is_empty() {
-                continue;
-            }
-            if let Some(folder) = folder_filter {
-                if !item.summary.folders.iter().any(|f| f == folder) {
+        // Fast path: default mtime_desc without color scoring preserves pre-sorted order with zero sorting overhead.
+        if sort_mode == SortMode::MtimeDesc && target_color.is_none() {
+            let mut matched = Vec::new();
+            let mut total = 0usize;
+            for item in &self.items {
+                if !matches_basic_filters(
+                    item,
+                    params,
+                    q_lower.as_deref(),
+                    folder_filter,
+                    tag_filter,
+                    &ext_filters,
+                ) {
                     continue;
                 }
-            }
-            if let Some(tag) = tag_filter {
-                if !item
-                    .summary
-                    .tags
-                    .iter()
-                    .any(|t| t == tag || t.eq_ignore_ascii_case(tag))
-                {
-                    continue;
+                if total >= offset && matched.len() < limit {
+                    matched.push(item.summary.clone());
                 }
+                total += 1;
             }
-            if let Some(ref q) = q_lower {
-                let hit = item.name_lower.contains(q)
-                    || item.ext_lower.contains(q)
-                    || item.annotation_lower.contains(q)
-                    || item.tags_lower.iter().any(|t| t.contains(q));
-                if !hit {
-                    continue;
-                }
-            }
-
-            if total >= offset && matched.len() < limit {
-                matched.push(item.summary.clone());
-            }
-            total += 1;
+            let has_more = offset + matched.len() < total;
+            return PagedItemsResponse {
+                total,
+                page,
+                limit,
+                has_more,
+                items: matched,
+            };
         }
 
-        let has_more = offset + matched.len() < total;
+        // General path: collect matching candidates (with optional color distance), sort, and paginate.
+        let mut candidates: Vec<(usize, f64, u16)> = Vec::new();
+        for (idx, item) in self.items.iter().enumerate() {
+            if !matches_basic_filters(
+                item,
+                params,
+                q_lower.as_deref(),
+                folder_filter,
+                tag_filter,
+                &ext_filters,
+            ) {
+                continue;
+            }
+
+            if let Some(target) = target_color {
+                let Some((dist, ratio_permille)) =
+                    best_palette_match(&item.summary.palettes, target)
+                else {
+                    continue;
+                };
+                if dist > tolerance {
+                    continue;
+                }
+                candidates.push((idx, dist, ratio_permille));
+            } else {
+                candidates.push((idx, 0.0, 0));
+            }
+        }
+
+        match sort_mode {
+            SortMode::MtimeDesc => {
+                // `self.items` is already sorted by mtime desc, id asc.
+            }
+            SortMode::MtimeAsc => {
+                candidates.sort_by(|&(ia, _, _), &(ib, _, _)| {
+                    let a = &self.items[ia].summary;
+                    let b = &self.items[ib].summary;
+                    a.mtime.cmp(&b.mtime).then_with(|| a.id.cmp(&b.id))
+                });
+            }
+            SortMode::SizeDesc => {
+                candidates.sort_by(|&(ia, _, _), &(ib, _, _)| {
+                    let a = &self.items[ia].summary;
+                    let b = &self.items[ib].summary;
+                    b.size
+                        .cmp(&a.size)
+                        .then_with(|| b.mtime.cmp(&a.mtime))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+            SortMode::StarDesc => {
+                candidates.sort_by(|&(ia, _, _), &(ib, _, _)| {
+                    let a = &self.items[ia].summary;
+                    let b = &self.items[ib].summary;
+                    b.star
+                        .cmp(&a.star)
+                        .then_with(|| b.mtime.cmp(&a.mtime))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+            SortMode::ColorAsc => {
+                candidates.sort_by(|&(ia, da, ra), &(ib, db, rb)| {
+                    let a = &self.items[ia].summary;
+                    let b = &self.items[ib].summary;
+                    da.total_cmp(&db)
+                        .then_with(|| rb.cmp(&ra))
+                        .then_with(|| b.mtime.cmp(&a.mtime))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+        }
+
+        let total = candidates.len();
+        let items: Vec<ItemSummary> = candidates
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(idx, _, _)| self.items[idx].summary.clone())
+            .collect();
+        let has_more = offset + items.len() < total;
+
         PagedItemsResponse {
             total,
             page,
             limit,
             has_more,
-            items: matched,
+            items,
         }
     }
 
@@ -206,6 +469,185 @@ impl LibraryIndex {
         let item = &self.items[idx];
         item.file_path.as_ref().filter(|p| p.exists()).cloned()
     }
+}
+
+fn matches_basic_filters(
+    item: &IndexedItem,
+    params: &ItemQuery,
+    q_lower: Option<&str>,
+    folder_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    ext_filters: &[String],
+) -> bool {
+    if params.unfiled && !item.summary.folders.is_empty() {
+        return false;
+    }
+    if let Some(star) = params.star {
+        if item.summary.star != star {
+            return false;
+        }
+    }
+    if let Some(min_star) = params.min_star {
+        if item.summary.star < min_star {
+            return false;
+        }
+    }
+    if !ext_filters.is_empty() && !ext_filters.iter().any(|e| *e == item.ext_lower) {
+        return false;
+    }
+    if let Some(folder) = folder_filter {
+        if !item.summary.folders.iter().any(|f| f == folder) {
+            return false;
+        }
+    }
+    if let Some(tag) = tag_filter {
+        if !item
+            .summary
+            .tags
+            .iter()
+            .any(|t| t == tag || t.eq_ignore_ascii_case(tag))
+        {
+            return false;
+        }
+    }
+    if let Some(q) = q_lower {
+        let hit = item.name_lower.contains(q)
+            || item.ext_lower.contains(q)
+            || item.annotation_lower.contains(q)
+            || item.url_lower.contains(q)
+            || item.tags_lower.iter().any(|t| t.contains(q));
+        if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn parse_hex_color(input: &str) -> Option<[u8; 3]> {
+    let hex = input.trim().trim_start_matches('#');
+    if hex.len() == 6 && hex.is_ascii() {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some([r, g, b]);
+    }
+    if hex.len() == 3 && hex.is_ascii() {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        return Some([r, g, b]);
+    }
+    None
+}
+
+/// Redmean perceptual RGB color distance in `[0.0, 765.0]`.
+pub fn perceptual_color_distance(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let r_mean = (a[0] as f64 + b[0] as f64) * 0.5;
+    let dr = a[0] as f64 - b[0] as f64;
+    let dg = a[1] as f64 - b[1] as f64;
+    let db = a[2] as f64 - b[2] as f64;
+    let wr = 2.0 + r_mean / 256.0;
+    let wg = 4.0;
+    let wb = 2.0 + (255.0 - r_mean) / 256.0;
+    (wr * dr * dr + wg * dg * dg + wb * db * db).sqrt()
+}
+
+fn best_palette_match(palettes: &[PaletteColor], target: [u8; 3]) -> Option<(f64, u16)> {
+    let mut best: Option<(f64, u16)> = None;
+    for p in palettes {
+        let dist = perceptual_color_distance(target, p.color);
+        match best {
+            None => best = Some((dist, p.ratio_permille)),
+            Some((best_dist, best_ratio)) => {
+                if dist < best_dist || (dist == best_dist && p.ratio_permille > best_ratio) {
+                    best = Some((dist, p.ratio_permille));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn convert_palettes(raw_palettes: Vec<RawPaletteJson>) -> Vec<PaletteColor> {
+    let max_ratio = raw_palettes
+        .iter()
+        .filter_map(|p| p.ratio)
+        .filter(|r| r.is_finite() && *r >= 0.0)
+        .fold(0.0_f64, f64::max);
+
+    raw_palettes
+        .into_iter()
+        .filter_map(|raw| {
+            let color = raw.color?;
+            let ratio_permille = if let Some(pm) = raw.ratio_permille {
+                pm.min(1000)
+            } else if let Some(r) = raw.ratio.filter(|v| v.is_finite() && *v >= 0.0) {
+                let scaled = if max_ratio <= 1.0 {
+                    r * 1000.0
+                } else if max_ratio <= 100.0 {
+                    r * 10.0
+                } else {
+                    r
+                };
+                scaled.round().clamp(0.0, 1000.0) as u16
+            } else {
+                0
+            };
+            Some(PaletteColor {
+                color,
+                ratio_permille,
+            })
+        })
+        .collect()
+}
+
+fn clean_unique_strings(items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let owned = trimmed.to_string();
+        if seen.insert(owned.clone()) {
+            out.push(owned);
+        }
+    }
+    out
+}
+
+fn derive_stem_lower(name: &str, ext_lower: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    if !ext_lower.is_empty() {
+        let suffix = format!(".{}", ext_lower);
+        if lower.ends_with(&suffix) && lower.len() > suffix.len() {
+            return lower[..lower.len() - suffix.len()].to_string();
+        }
+    }
+    lower
+}
+
+fn split_filename_stem_ext(filename: &str) -> (String, String) {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    let path = Path::new(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_start_matches('.').to_lowercase())
+        .unwrap_or_default();
+    let stem = if ext.is_empty() {
+        trimmed.to_lowercase()
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_lowercase()
+    };
+    (stem, ext)
 }
 
 fn load_info_dir(info_dir: &Path, dir_id: &str) -> Option<IndexedItem> {
@@ -244,7 +686,9 @@ fn load_info_dir(info_dir: &Path, dir_id: &str) -> Option<IndexedItem> {
 
     let name_lower = raw.name.to_lowercase();
     let annotation_lower = raw.annotation.to_lowercase();
+    let url_lower = raw.url.to_lowercase();
     let tags_lower = raw.tags.iter().map(|t| t.to_lowercase()).collect();
+    let palettes = convert_palettes(raw.palettes);
 
     let summary = ItemSummary {
         id,
@@ -258,11 +702,15 @@ fn load_info_dir(info_dir: &Path, dir_id: &str) -> Option<IndexedItem> {
         folders: raw.folders,
         has_thumbnail,
         mtime,
+        annotation: raw.annotation,
+        url: raw.url,
+        palettes,
     };
 
     Some(IndexedItem {
         summary,
         annotation_lower,
+        url_lower,
         name_lower,
         ext_lower,
         tags_lower,
@@ -338,19 +786,21 @@ fn resolve_assets_in_info_dir(
 mod tests {
     use super::*;
 
-    #[test]
-    fn library_index_filters_deleted_and_queries() {
-        let tmp = std::env::temp_dir().join(format!("eaglesync-idx-test-{}", uuid::Uuid::new_v4()));
+    fn create_test_library() -> (PathBuf, LibraryIndex) {
+        let tmp =
+            std::env::temp_dir().join(format!("eaglesync-idx-test-{}", uuid::Uuid::new_v4()));
         let info1 = tmp.join("images").join("item1.info");
         let info2 = tmp.join("images").join("item2.info");
         let info3 = tmp.join("images").join("item3.info");
+        let info4 = tmp.join("images").join("item4.info");
         fs::create_dir_all(&info1).unwrap();
         fs::create_dir_all(&info2).unwrap();
         fs::create_dir_all(&info3).unwrap();
+        fs::create_dir_all(&info4).unwrap();
 
         fs::write(
             info1.join("metadata.json"),
-            r#"{"id":"item1","name":"测试灵感","ext":"png","size":100,"width":10,"height":10,"star":5,"tags":["UI","中文标签"],"folders":["f-1"],"isDeleted":false,"mtime":2000}"#,
+            r#"{"id":"item1","name":"测试灵感","ext":"png","size":100,"width":10,"height":10,"star":5,"tags":["UI","中文标签"],"folders":["f-1"],"annotation":"设计参考","url":"https://example.com/1","palettes":[{"color":[240,40,40],"ratio":0.65},{"color":[20,20,20],"ratio":0.35}],"isDeleted":false,"mtime":2000}"#,
         )
         .unwrap();
         fs::write(info1.join("测试灵感_thumbnail.png"), b"PNG").unwrap();
@@ -358,7 +808,7 @@ mod tests {
 
         fs::write(
             info2.join("metadata.json"),
-            r#"{"id":"item2","name":"unfiled_shot","ext":"jpg","size":200,"width":20,"height":20,"star":0,"tags":[],"folders":[],"isDeleted":false,"mtime":3000}"#,
+            r#"{"id":"item2","name":"unfiled_shot","ext":"jpg","size":500,"width":20,"height":20,"star":0,"tags":[],"folders":[],"annotation":"","url":"","palettes":[{"color":[30,130,245],"ratio":48.27},{"color":[250,250,250],"ratio":51.73}],"isDeleted":false,"mtime":3000}"#,
         )
         .unwrap();
         fs::write(info2.join("unfiled_shot.jpg"), b"JPGDATA").unwrap();
@@ -369,19 +819,38 @@ mod tests {
         )
         .unwrap();
 
+        fs::write(
+            info4.join("metadata.json"),
+            r#"{"id":"item4","name":"warm_poster","ext":"webp","size":250,"width":30,"height":40,"star":3,"tags":["Poster"],"folders":["f-2"],"annotation":"暖色调海报","url":"https://example.com/4","palettes":[{"color":[220,60,55],"ratio":80}],"isDeleted":false,"mtime":1000}"#,
+        )
+        .unwrap();
+        fs::write(info4.join("warm_poster.webp"), b"WEBPDATA").unwrap();
+
         let idx = LibraryIndex::build_from_library(&tmp);
-        assert_eq!(idx.len(), 2);
+        (tmp, idx)
+    }
+
+    #[test]
+    fn library_index_filters_deleted_and_queries() {
+        let (tmp, idx) = create_test_library();
+        assert_eq!(idx.len(), 3);
 
         let all = idx.query(&ItemQuery {
             page: 1,
             limit: 10,
             ..Default::default()
         });
-        assert_eq!(all.total, 2);
+        assert_eq!(all.total, 3);
         assert_eq!(all.items[0].id, "item2");
         assert_eq!(all.items[1].id, "item1");
+        assert_eq!(all.items[2].id, "item4");
         assert!(all.items[0].has_thumbnail);
         assert!(all.items[1].has_thumbnail);
+        assert_eq!(all.items[1].url, "https://example.com/1");
+        assert_eq!(all.items[1].annotation, "设计参考");
+        assert_eq!(all.items[1].palettes[0].ratio_permille, 650);
+        assert_eq!(all.items[0].palettes[0].ratio_permille, 483);
+        assert_eq!(all.items[2].palettes[0].ratio_permille, 800);
 
         let q_zh = idx.query(&ItemQuery {
             q: Some("中文".to_string()),
@@ -400,6 +869,156 @@ mod tests {
         });
         assert_eq!(unfiled.total, 1);
         assert_eq!(unfiled.items[0].id, "item2");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn star_min_star_ext_sort_and_color_filters() {
+        let (tmp, idx) = create_test_library();
+
+        // Exact star=0
+        let zero_star = idx.query(&ItemQuery {
+            star: Some(0),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(zero_star.total, 1);
+        assert_eq!(zero_star.items[0].id, "item2");
+
+        // min_star=3
+        let min_star = idx.query(&ItemQuery {
+            min_star: Some(3),
+            sort: Some("star_desc".to_string()),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(min_star.total, 2);
+        assert_eq!(min_star.items[0].id, "item1");
+        assert_eq!(min_star.items[1].id, "item4");
+
+        // Comma-separated ext filter + size_desc sort
+        let ext_res = idx.query(&ItemQuery {
+            ext: Some("png, .webp".to_string()),
+            sort: Some("size_desc".to_string()),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(ext_res.total, 2);
+        assert_eq!(ext_res.items[0].id, "item4");
+        assert_eq!(ext_res.items[1].id, "item1");
+
+        // mtime_asc sort
+        let asc_res = idx.query(&ItemQuery {
+            sort: Some("mtime_asc".to_string()),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(
+            asc_res.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["item4", "item1", "item2"]
+        );
+
+        // Color filter: #EF2828 is closer to item1 [240,40,40] than item4 [220,60,55]
+        let red_res = idx.query(&ItemQuery {
+            color: Some("#EF2828".to_string()),
+            tolerance: Some(120.0),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(red_res.total, 2);
+        assert_eq!(red_res.items[0].id, "item1");
+        assert_eq!(red_res.items[1].id, "item4");
+
+        // Tight tolerance only hits item1
+        let tight_red = idx.query(&ItemQuery {
+            color: Some("F02828".to_string()),
+            tolerance: Some(10.0),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(tight_red.total, 1);
+        assert_eq!(tight_red.items[0].id, "item1");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dedup_matching_and_apply_item_update() {
+        let (tmp, mut idx) = create_test_library();
+
+        let matches = idx.check_duplicates(&[
+            DuplicateCandidate {
+                client_id: "c1".to_string(),
+                filename: "UNFILED_SHOT.JPG".to_string(),
+                size: 500,
+            },
+            DuplicateCandidate {
+                client_id: "c2".to_string(),
+                filename: "unfiled_shot.jpg".to_string(),
+                size: 999,
+            },
+            DuplicateCandidate {
+                client_id: "c3".to_string(),
+                filename: "测试灵感.png".to_string(),
+                size: 100,
+            },
+        ]);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].client_id, "c1");
+        assert_eq!(matches[0].existing_item_id, "item2");
+        assert_eq!(matches[1].client_id, "c3");
+        assert_eq!(matches[1].existing_item_id, "item1");
+
+        let updated = idx.apply_item_update(
+            &["item2".to_string(), "missing".to_string()],
+            &InternalUpdateItemRequest {
+                folders: Some(vec!["f-1".to_string()]),
+                tags_add: Some(vec!["Mobile".to_string(), "Synced".to_string()]),
+                star: Some(4),
+                annotation: Some("Updated note".to_string()),
+                website: Some("https://eagle.cool/updated".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(updated, vec!["item2".to_string()]);
+
+        let res = idx.query(&ItemQuery {
+            q: Some("eagle.cool/updated".to_string()),
+            star: Some(4),
+            tag: Some("mobile".to_string()),
+            folder: Some("f-1".to_string()),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(res.total, 1);
+        assert_eq!(res.items[0].id, "item2");
+        assert_eq!(res.items[0].annotation, "Updated note");
+        assert_eq!(res.items[0].url, "https://eagle.cool/updated");
+        assert_eq!(res.items[0].tags, vec!["Mobile", "Synced"]);
+
+        // Now remove one tag
+        idx.apply_item_update(
+            &["item2".to_string()],
+            &InternalUpdateItemRequest {
+                tags_remove: Some(vec!["Mobile".to_string()]),
+                ..Default::default()
+            },
+        );
+        let after_remove = idx.query(&ItemQuery {
+            star: Some(4),
+            page: 1,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(after_remove.items[0].tags, vec!["Synced"]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

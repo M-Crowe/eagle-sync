@@ -7,13 +7,15 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use core_protocol::{
-    DeviceInfo, LibraryMeta, UploadMeta, WsEvent, HEADER_AUTH_TOKEN, HEADER_BRIDGE_TOKEN,
-    HEADER_UPLOAD_META, PROTOCOL_VERSION,
+    BatchUpdateItemsRequest, CreateNoteRequest, CreateNoteResponse, DeviceInfo,
+    DuplicateCheckRequest, DuplicateCheckResponse, InternalUpdateItemRequest, LibraryMeta,
+    UpdateItemRequest, UpdateItemResponse, UploadMeta, WsEvent, HEADER_AUTH_TOKEN,
+    HEADER_BRIDGE_TOKEN, HEADER_UPLOAD_META, PROTOCOL_VERSION,
 };
 use futures_util::TryStreamExt;
 use serde::Deserialize;
@@ -47,8 +49,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(v2_stream).layer(DefaultBodyLimit::disable()),
         )
         .route("/v2/items", get(v2_items))
+        .route("/v2/items/batch-update", post(v2_items_batch_update))
+        .route("/v2/items/check-duplicates", post(v2_items_check_duplicates))
+        .route("/v2/items/:id", patch(v2_item_patch))
         .route("/v2/items/:id/thumb", get(v2_item_thumb))
         .route("/v2/items/:id/file", get(v2_item_file))
+        .route("/v2/note", post(v2_note))
         .route("/v2/ws", get(v2_ws))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -356,14 +362,83 @@ struct ItemsQueryParams {
     folder: Option<String>,
     tag: Option<String>,
     unfiled: Option<String>,
-    page: Option<usize>,
-    limit: Option<usize>,
+    star: Option<String>,
+    min_star: Option<String>,
+    ext: Option<String>,
+    sort: Option<String>,
+    color: Option<String>,
+    tolerance: Option<String>,
+    page: Option<String>,
+    limit: Option<String>,
+}
+
+fn parse_opt_u8(raw: Option<String>, name: &str) -> Result<Option<u8>, String> {
+    let Some(s) = raw.map(|v| v.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    s.parse::<u8>()
+        .map(Some)
+        .map_err(|_| format!("Invalid {} value: {}", name, s))
+}
+
+fn parse_opt_f64(raw: Option<String>, name: &str) -> Result<Option<f64>, String> {
+    let Some(s) = raw.map(|v| v.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    s.parse::<f64>()
+        .map(Some)
+        .map_err(|_| format!("Invalid {} value: {}", name, s))
+}
+
+fn parse_opt_usize(raw: Option<String>, name: &str) -> Result<Option<usize>, String> {
+    let Some(s) = raw.map(|v| v.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    s.parse::<usize>()
+        .map(Some)
+        .map_err(|_| format!("Invalid {} value: {}", name, s))
 }
 
 async fn v2_items(
     State(state): State<Arc<AppState>>,
     Query(params): Query<ItemsQueryParams>,
-) -> impl IntoResponse {
+) -> Response {
+    let star = match parse_opt_u8(params.star, "star") {
+        Ok(v) => v,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err })))
+                .into_response();
+        }
+    };
+    let min_star = match parse_opt_u8(params.min_star, "min_star") {
+        Ok(v) => v,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err })))
+                .into_response();
+        }
+    };
+    let tolerance = match parse_opt_f64(params.tolerance, "tolerance") {
+        Ok(v) => v,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err })))
+                .into_response();
+        }
+    };
+    let page = match parse_opt_usize(params.page, "page") {
+        Ok(v) => v.unwrap_or(1),
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err })))
+                .into_response();
+        }
+    };
+    let limit = match parse_opt_usize(params.limit, "limit") {
+        Ok(v) => v.unwrap_or(50),
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err })))
+                .into_response();
+        }
+    };
+
     let unfiled = matches!(
         params.unfiled.as_deref().map(str::trim),
         Some("true") | Some("1") | Some("TRUE")
@@ -373,13 +448,258 @@ async fn v2_items(
         folder: params.folder,
         tag: params.tag,
         unfiled,
-        page: params.page.unwrap_or(1),
-        limit: params.limit.unwrap_or(50),
+        star,
+        min_star,
+        ext: params.ext,
+        sort: params.sort,
+        color: params.color,
+        tolerance,
+        page,
+        limit,
     };
 
     let idx = state.index.read().await;
     let res = idx.query(&query);
-    Json(res)
+    Json(res).into_response()
+}
+
+async fn execute_item_update(
+    state: Arc<AppState>,
+    internal_req: InternalUpdateItemRequest,
+) -> Response {
+    match state.update_items_via_bridge(&internal_req).await {
+        Ok((status_code, resp)) => {
+            if !resp.updated_ids.is_empty() {
+                {
+                    let mut idx = state.index.write().await;
+                    idx.apply_item_update(&resp.updated_ids, &internal_req);
+                }
+                let _ = state.ws_tx.send(WsEvent::ItemUpdated {
+                    item_ids: resp.updated_ids.clone(),
+                });
+                if internal_req.tags.is_some()
+                    || internal_req.tags_add.is_some()
+                    || internal_req.tags_remove.is_some()
+                {
+                    let state_clone = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        state_clone.broadcast_meta_update().await;
+                    });
+                }
+            }
+            let status =
+                StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (status, Json(resp)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(UpdateItemResponse {
+                ok: false,
+                updated_ids: Vec::new(),
+                failed: Vec::new(),
+                error: Some(err),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn v2_item_patch(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateItemRequest>,
+) -> Response {
+    if !is_valid_item_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(UpdateItemResponse {
+                ok: false,
+                updated_ids: Vec::new(),
+                failed: Vec::new(),
+                error: Some("Invalid item id".to_string()),
+            }),
+        )
+            .into_response();
+    }
+
+    let internal_req = InternalUpdateItemRequest {
+        item_id: id.clone(),
+        item_ids: vec![id],
+        folders: body.folders,
+        tags: body.tags,
+        tags_add: body.tags_add,
+        tags_remove: body.tags_remove,
+        star: body.star,
+        annotation: body.annotation,
+        website: body.website,
+    };
+    execute_item_update(state, internal_req).await
+}
+
+async fn v2_items_batch_update(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BatchUpdateItemsRequest>,
+) -> Response {
+    let clean_ids: Vec<String> = body
+        .item_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(UpdateItemResponse {
+                ok: false,
+                updated_ids: Vec::new(),
+                failed: Vec::new(),
+                error: Some("item_ids cannot be empty".to_string()),
+            }),
+        )
+            .into_response();
+    }
+    if clean_ids.iter().any(|id| !is_valid_item_id(id)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(UpdateItemResponse {
+                ok: false,
+                updated_ids: Vec::new(),
+                failed: Vec::new(),
+                error: Some("Invalid item id in item_ids".to_string()),
+            }),
+        )
+            .into_response();
+    }
+
+    let internal_req = InternalUpdateItemRequest {
+        item_id: String::new(),
+        item_ids: clean_ids,
+        folders: body.folders,
+        tags: body.tags,
+        tags_add: body.tags_add,
+        tags_remove: body.tags_remove,
+        star: body.star,
+        annotation: body.annotation,
+        website: body.website,
+    };
+    execute_item_update(state, internal_req).await
+}
+
+fn derive_note_display_name(req: &CreateNoteRequest) -> String {
+    if let Some(ref title) = req.title {
+        let t = title.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Some(ref website) = req.website {
+        let w = website.trim();
+        if !w.is_empty() {
+            return w.to_string();
+        }
+    }
+    let first_line = req
+        .annotation
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("note");
+    let clipped: String = first_line.chars().take(48).collect();
+    format!("{}.txt", clipped)
+}
+
+async fn v2_note(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreateNoteRequest>,
+) -> Response {
+    let has_title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_website = body
+        .website
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_annotation = !body.annotation.trim().is_empty();
+
+    if !has_title && !has_website && !has_annotation {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CreateNoteResponse {
+                ok: false,
+                task_id: String::new(),
+                item_id: None,
+                error: Some("Note requires title, website, or annotation".to_string()),
+            }),
+        )
+            .into_response();
+    }
+
+    let task_id = Uuid::new_v4().to_string();
+    let filename = derive_note_display_name(&body);
+
+    match state.create_note_via_bridge(&body).await {
+        Ok(resp) => {
+            let item_id = resp.item_id.unwrap_or_default();
+            let _ = state.ws_tx.send(WsEvent::ImportSuccess {
+                task_id: task_id.clone(),
+                item_id: item_id.clone(),
+                filename,
+            });
+            if let Some(lib_path) = state.library_path.read().await.clone() {
+                let state_clone = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = state_clone.rebuild_index_from_path(&lib_path).await;
+                });
+            }
+            if !body.tags.is_empty() {
+                let state_clone = Arc::clone(&state);
+                tokio::spawn(async move {
+                    state_clone.broadcast_meta_update().await;
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(CreateNoteResponse {
+                    ok: true,
+                    task_id,
+                    item_id: Some(item_id),
+                    error: None,
+                }),
+            )
+                .into_response()
+        }
+        Err((status_code, err)) => {
+            let _ = state.ws_tx.send(WsEvent::ImportFailed {
+                task_id: task_id.clone(),
+                filename,
+                error: err.clone(),
+            });
+            let status =
+                StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (
+                status,
+                Json(CreateNoteResponse {
+                    ok: false,
+                    task_id,
+                    item_id: None,
+                    error: Some(err),
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn v2_items_check_duplicates(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DuplicateCheckRequest>,
+) -> impl IntoResponse {
+    let idx = state.index.read().await;
+    let matches = idx.check_duplicates(&body.candidates);
+    Json(DuplicateCheckResponse { matches })
 }
 
 fn is_valid_item_id(id: &str) -> bool {

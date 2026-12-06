@@ -1,18 +1,30 @@
 package com.eaglesync.mobile
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
@@ -20,6 +32,7 @@ import app.tauri.plugin.Plugin
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -35,11 +48,22 @@ class ShareFilesArgs {
   var paths: List<String> = emptyList()
 }
 
+@InvokeArg
+class SaveToGalleryArgs {
+  var paths: List<String> = emptyList()
+}
+
+@InvokeArg
+class RequestDeleteOriginalsArgs {
+  var uris: List<String> = emptyList()
+}
+
 data class StagedFilePayload(
   val path: String,
   val name: String,
   val mime: String,
-  val size: Long
+  val size: Long,
+  val source_uri: String? = null
 )
 
 data class InboundSharePayload(
@@ -48,8 +72,14 @@ data class InboundSharePayload(
   val website: String?
 )
 
-@TauriPlugin
+@TauriPlugin(
+  permissions = [
+    Permission(strings = [Manifest.permission.WRITE_EXTERNAL_STORAGE], alias = "legacyStorage")
+  ]
+)
 class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
+
+  private val pendingDeleteCounts = ConcurrentHashMap<Long, Pair<Int, Int>>()
 
   @Command
   fun setInboundChannel(invoke: Invoke) {
@@ -206,6 +236,228 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  @Command
+  fun saveToGallery(invoke: Invoke) {
+    val args = invoke.parseArgs(SaveToGalleryArgs::class.java)
+    if (args.paths.isEmpty()) {
+      invoke.resolveObject(mapOf("saved" to 0, "failed" to 0))
+      return
+    }
+
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+      val granted = ContextCompat.checkSelfPermission(
+        activity,
+        Manifest.permission.WRITE_EXTERNAL_STORAGE
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!granted) {
+        activity.runOnUiThread {
+          requestPermissionForAlias("legacyStorage", invoke, "onLegacyStoragePermResult")
+        }
+        return
+      }
+    }
+
+    performSaveToGallery(invoke, args.paths)
+  }
+
+  @PermissionCallback
+  fun onLegacyStoragePermResult(invoke: Invoke) {
+    val granted = ContextCompat.checkSelfPermission(
+      activity,
+      Manifest.permission.WRITE_EXTERNAL_STORAGE
+    ) == PackageManager.PERMISSION_GRANTED
+    val args = invoke.parseArgs(SaveToGalleryArgs::class.java)
+    if (!granted) {
+      invoke.resolveObject(mapOf("saved" to 0, "failed" to args.paths.size))
+      return
+    }
+    performSaveToGallery(invoke, args.paths)
+  }
+
+  private fun performSaveToGallery(invoke: Invoke, paths: List<String>) {
+    val appCtx = activity.applicationContext
+    val sharedOutDir = File(appCtx.cacheDir, "shared_out")
+    val sharedOutCanonical = runCatching { sharedOutDir.canonicalPath }.getOrNull()
+
+    ioExecutor.execute {
+      var saved = 0
+      var failed = 0
+      val resolver = appCtx.contentResolver
+
+      for (rawPath in paths) {
+        val srcFile = File(rawPath)
+        if (!srcFile.exists() || !srcFile.isFile) {
+          failed++
+          continue
+        }
+
+        val ext = srcFile.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+          ?: if (ext in VIDEO_EXTENSIONS) "video/mp4" else "image/jpeg"
+        val isVideo = mime.startsWith("video/")
+
+        val ok = try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveViaMediaStoreApi29(resolver, srcFile, mime, isVideo)
+          } else {
+            saveViaLegacyPublicPictures(appCtx, srcFile, mime)
+          }
+        } catch (_: Exception) {
+          false
+        }
+
+        if (ok) {
+          saved++
+          val srcCanonical = runCatching { srcFile.canonicalPath }.getOrNull()
+          if (sharedOutCanonical != null && srcCanonical != null &&
+            srcCanonical.startsWith(sharedOutCanonical + File.separator)
+          ) {
+            runCatching { srcFile.delete() }
+          }
+        } else {
+          failed++
+        }
+      }
+
+      invoke.resolveObject(mapOf("saved" to saved, "failed" to failed))
+    }
+  }
+
+  private fun saveViaMediaStoreApi29(
+    resolver: android.content.ContentResolver,
+    srcFile: File,
+    mime: String,
+    isVideo: Boolean
+  ): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+
+    val collection = if (isVideo) {
+      MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    } else {
+      MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    }
+
+    val relPathsToTry = if (isVideo) {
+      listOf("${Environment.DIRECTORY_PICTURES}/Eagle Sync", "${Environment.DIRECTORY_MOVIES}/Eagle Sync")
+    } else {
+      listOf("${Environment.DIRECTORY_PICTURES}/Eagle Sync")
+    }
+
+    var insertedUri: Uri? = null
+    for (relPath in relPathsToTry) {
+      val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, srcFile.name)
+        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+      }
+      try {
+        insertedUri = resolver.insert(collection, values)
+        if (insertedUri != null) break
+      } catch (_: IllegalArgumentException) {
+        // Retry with Movies/Eagle Sync for video on strict OEM MediaProvider
+      }
+    }
+
+    val uri = insertedUri ?: return false
+    return try {
+      resolver.openOutputStream(uri)?.use { out ->
+        srcFile.inputStream().use { input ->
+          input.copyTo(out, bufferSize = 65536)
+        }
+      } ?: throw IllegalStateException("openOutputStream returned null")
+
+      val doneValues = ContentValues().apply {
+        put(MediaStore.MediaColumns.IS_PENDING, 0)
+      }
+      resolver.update(uri, doneValues, null, null)
+      true
+    } catch (e: Exception) {
+      runCatching { resolver.delete(uri, null, null) }
+      false
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun saveViaLegacyPublicPictures(
+    context: Context,
+    srcFile: File,
+    mime: String
+  ): Boolean {
+    val picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+    val targetDir = File(picturesRoot, "Eagle Sync").apply { mkdirs() }
+    var destFile = File(targetDir, srcFile.name)
+    if (destFile.exists()) {
+      val stem = srcFile.nameWithoutExtension
+      val ext = srcFile.extension
+      val suffix = UUID.randomUUID().toString().take(6)
+      destFile = if (ext.isNotEmpty()) File(targetDir, "${stem}_$suffix.$ext") else File(targetDir, "${stem}_$suffix")
+    }
+    srcFile.inputStream().use { input ->
+      FileOutputStream(destFile).use { output ->
+        input.copyTo(output, bufferSize = 65536)
+      }
+    }
+    MediaScannerConnection.scanFile(context, arrayOf(destFile.absolutePath), arrayOf(mime), null)
+    return true
+  }
+
+  @Command
+  fun requestDeleteOriginals(invoke: Invoke) {
+    val args = invoke.parseArgs(RequestDeleteOriginalsArgs::class.java)
+    if (args.uris.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+      invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to false, "skipped" to args.uris.size))
+      return
+    }
+
+    val appCtx = activity.applicationContext
+    ioExecutor.execute {
+      val validUris = mutableListOf<Uri>()
+      var skipped = 0
+
+      for (raw in args.uris) {
+        val parsed = runCatching { Uri.parse(raw) }.getOrNull()
+        val mediaUri = parsed?.let { resolveMediaStoreUri(appCtx, it) }
+        if (mediaUri != null && mediaStoreEntryExists(appCtx, mediaUri)) {
+          validUris.add(mediaUri)
+        } else {
+          skipped++
+        }
+      }
+
+      if (validUris.isEmpty()) {
+        invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to false, "skipped" to skipped))
+        return@execute
+      }
+
+      try {
+        val pendingIntent = MediaStore.createDeleteRequest(appCtx.contentResolver, validUris)
+        val request = IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+        pendingDeleteCounts[invoke.id] = Pair(validUris.size, skipped)
+        activity.runOnUiThread {
+          try {
+            startIntentSenderForResult(invoke, request, "onDeleteOriginalsResult")
+          } catch (e: Exception) {
+            pendingDeleteCounts.remove(invoke.id)
+            invoke.reject("Failed to start delete confirmation: ${e.message}")
+          }
+        }
+      } catch (e: Exception) {
+        invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to false, "skipped" to args.uris.size))
+      }
+    }
+  }
+
+  @ActivityCallback
+  fun onDeleteOriginalsResult(invoke: Invoke, result: ActivityResult) {
+    val (requestedCount, skipped) = pendingDeleteCounts.remove(invoke.id) ?: Pair(0, 0)
+    if (result.resultCode == Activity.RESULT_OK) {
+      invoke.resolveObject(mapOf("deleted" to requestedCount, "cancelled" to false, "skipped" to skipped))
+    } else {
+      invoke.resolveObject(mapOf("deleted" to 0, "cancelled" to true, "skipped" to skipped))
+    }
+  }
+
   companion object {
     private val queueLock = Any()
     private val cleanupLock = Any()
@@ -224,6 +476,7 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
     private var pendingShareOutCleanup: ScheduledFuture<*>? = null
 
     private val urlRegex = Regex("""https?://[^\s<>"'\]\)]+""", RegexOption.IGNORE_CASE)
+    private val VIDEO_EXTENSIONS = setOf("mp4", "mov", "m4v", "mkv", "webm", "avi", "3gp")
 
     fun onAppCreate(context: Context) {
       cancelScheduledShareOutCleanup()
@@ -365,6 +618,64 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
       }
     }
 
+    private fun resolveMediaStoreUri(context: Context, uri: Uri): Uri? {
+      if (uri.scheme != "content") return null
+
+      if (uri.authority == MediaStore.AUTHORITY) {
+        val segments = uri.pathSegments
+        val isPickerUri = segments.any { it == "picker" || it == "picker_get_content" }
+        val lastIsNumeric = uri.lastPathSegment?.toLongOrNull() != null
+        val isMediaCollection = segments.contains("images") || segments.contains("video")
+        if (!isPickerUri && isMediaCollection && lastIsNumeric) {
+          return uri
+        }
+      }
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val resolved = runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
+        if (resolved != null && resolved.authority == MediaStore.AUTHORITY) {
+          val segments = resolved.pathSegments
+          val isPickerUri = segments.any { it == "picker" || it == "picker_get_content" }
+          val lastIsNumeric = resolved.lastPathSegment?.toLongOrNull() != null
+          if (!isPickerUri && lastIsNumeric) {
+            return resolved
+          }
+        }
+      }
+
+      if (DocumentsContract.isDocumentUri(context, uri) &&
+        uri.authority == "com.android.providers.media.documents"
+      ) {
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+        val parts = docId.split(":", limit = 2)
+        if (parts.size == 2) {
+          val idNum = parts[1].toLongOrNull() ?: return null
+          val base = when (parts[0]) {
+            "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            else -> null
+          }
+          if (base != null) {
+            return ContentUris.withAppendedId(base, idNum)
+          }
+        }
+      }
+
+      return null
+    }
+
+    private fun mediaStoreEntryExists(context: Context, mediaUri: Uri): Boolean {
+      return runCatching {
+        context.contentResolver.query(
+          mediaUri,
+          arrayOf(MediaStore.MediaColumns._ID),
+          null,
+          null,
+          null
+        )?.use { it.moveToFirst() } ?: false
+      }.getOrDefault(false)
+    }
+
     @Suppress("DEPRECATION")
     private fun getStreamUri(intent: Intent): Uri? {
       return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -428,12 +739,15 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
             }
           } ?: continue
 
+          val resolvedSourceUri = resolveMediaStoreUri(context, uri)?.toString()
+
           result.add(
             StagedFilePayload(
               path = targetFile.absolutePath,
               name = finalName,
               mime = mime,
-              size = if (bytesWritten > 0L) bytesWritten else reportedSize
+              size = if (bytesWritten > 0L) bytesWritten else reportedSize,
+              source_uri = resolvedSourceUri
             )
           )
         } catch (_: Exception) {

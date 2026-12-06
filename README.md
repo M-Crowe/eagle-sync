@@ -29,6 +29,15 @@ eagle-sync/
 
 ## 版本演进
 
+### `v1.2.0`
+- **电脑图库反向整理（#1）**：打通 `PATCH /v2/items/:id`、`POST /v2/items/batch-update` 与 Eagle Bridge `/internal/item/update`，支持手机端单图/批量修改星级、标签（支持批量追加）、文件夹、注释与来源链接并即时同步内存索引与 WebSocket。
+- **纯链接 / 纯文本灵感入库（#2）**：新增 `POST /v2/note` 与 `/internal/note`，无图时也可直接将网址通过 `eagle.item.addBookmark` 或纯文本 `.txt` 卡片存入 Eagle。
+- **多维筛选与排序（#3）**：`/v2/items` 与手机图库新增星级（精确/最小星级）、格式（PNG/JPG/WEBP/MP4/GIF）、排序（最新/最早/体积/评分）筛选。
+- **大图元信息 + 存入手机相册（#4）**：大图预览展示 Eagle 色板、注释、尺寸与可点击来源链接，新增 Android `MediaStore` 原生保存至 `Pictures/Eagle Sync`（用完即删中转缓存）。
+- **传输去重提醒（#5）**：新增 `POST /v2/items/check-duplicates` O(1) 查重，入队即标记 `已存在` 并支持一键 `跳过重复`。
+- **可选传完询问删手机原图（#6）**：默认关闭；开启后待 Eagle 确认入库，通过 Android 11+ `MediaStore.createDeleteRequest` 弹窗确认清理系统相册原图。
+- **色板搜图（#7）**：解析 Eagle `metadata.json` `palettes` 主色调，支持预设/自定义颜色与容差匹配，点击预览色块即可搜相似色灵感。
+
 ### `v1.1.0`（基础架构里程碑）
 - Rust `core-protocol` + `desktop-engine` Sidecar（`PUT /v2/stream` 原始二进制流直传 + Base64 UTF-8 `X-Upload-Meta`、`stdin` EOF 防僵尸退出、mDNS `_eaglesync._tcp.local.` 广播）。
 - `eagle-plugin` 极薄回环桥（`/internal/meta`、`/internal/import`、`/internal/item/update`）与极简深色窄卡片 UI。

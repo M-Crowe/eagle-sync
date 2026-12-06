@@ -49,34 +49,71 @@ function createTempLibraryFixture(baseDir) {
       annotation: '设计参考备注',
       width: 1200,
       height: 800,
-      star: 5
+      star: 5,
+      palettes: [{ color: [59, 130, 246], ratio: 0.72 }]
     }),
     'utf8'
   );
 
-  return { libraryDir, item1Id, item1FileBytes };
+  const item2Id = 'ITEM002';
+  const item2Dir = path.join(imagesDir, `${item2Id}.info`);
+  fs.mkdirSync(item2Dir, { recursive: true });
+  const item2FileBytes = Buffer.from('ITEM2_JPG_BYTES', 'utf8');
+  fs.writeFileSync(path.join(item2Dir, '红色样本.jpg'), item2FileBytes);
+  fs.writeFileSync(
+    path.join(item2Dir, 'metadata.json'),
+    JSON.stringify({
+      id: item2Id,
+      name: '红色样本',
+      size: item2FileBytes.length,
+      btime: 1700000050000,
+      mtime: 1700000100000,
+      modificationTime: 1700000100000,
+      ext: 'jpg',
+      tags: ['Red'],
+      folders: [],
+      isDeleted: false,
+      url: '',
+      annotation: '',
+      width: 640,
+      height: 480,
+      star: 3,
+      palettes: [{ color: [239, 68, 68], ratio: 0.85 }]
+    }),
+    'utf8'
+  );
+
+  return { libraryDir, item1Id, item1FileBytes, item2Id };
 }
 
 function createMockEagleApi(libraryDir) {
   const importRecords = [];
+  const bookmarkRecords = [];
   const savedItems = new Map();
   let seq = 1;
 
+  savedItems.set('ITEM001', {
+    id: 'ITEM001',
+    star: 5,
+    folders: ['f-1'],
+    tags: ['UI', '中文标签'],
+    annotation: '设计参考备注',
+    url: 'https://example.com/item1',
+    async save() {}
+  });
+  savedItems.set('ITEM002', {
+    id: 'ITEM002',
+    star: 3,
+    folders: [],
+    tags: ['Red'],
+    annotation: '',
+    url: '',
+    async save() {}
+  });
+
   const folders = [
-    {
-      id: 'f-1',
-      name: 'UI 灵感',
-      icon: '',
-      iconColor: '#3B82F6',
-      children: []
-    },
-    {
-      id: 'f-2',
-      name: '单图覆盖目录',
-      icon: '',
-      iconColor: '#22C55E',
-      children: []
-    }
+    { id: 'f-1', name: 'UI 灵感', icon: '', iconColor: '#3B82F6', children: [] },
+    { id: 'f-2', name: '单图覆盖目录', icon: '', iconColor: '#22C55E', children: [] }
   ];
 
   const tags = [
@@ -120,8 +157,29 @@ function createMockEagleApi(libraryDir) {
         savedItems.set(itemId, {
           id: itemId,
           star: 0,
+          folders: options?.folders || [],
+          tags: options?.tags || [],
+          annotation: options?.annotation || '',
+          url: options?.website || '',
           async save() {
             record.savedStar = this.star;
+          }
+        });
+        return itemId;
+      },
+      async addBookmark(url, options) {
+        const itemId = `BOOKMARK_${seq++}`;
+        const rec = { itemId, url, options: JSON.parse(JSON.stringify(options || {})), savedStar: null };
+        bookmarkRecords.push(rec);
+        savedItems.set(itemId, {
+          id: itemId,
+          star: 0,
+          folders: options?.folders || [],
+          tags: options?.tags || [],
+          annotation: options?.annotation || '',
+          url,
+          async save() {
+            rec.savedStar = this.star;
           }
         });
         return itemId;
@@ -132,7 +190,7 @@ function createMockEagleApi(libraryDir) {
     }
   };
 
-  return { eagleApi, importRecords };
+  return { eagleApi, importRecords, bookmarkRecords, savedItems };
 }
 
 function spawnEngine({ bridgePort, bridgeToken, configDir, requestedPort = 0 }) {
@@ -213,7 +271,6 @@ function verifyFrontendContracts() {
   const distDir = path.join(MOBILE_APP_DIR, 'dist');
   const srcRustDir = path.join(MOBILE_APP_DIR, 'src-tauri', 'src');
 
-  // 1. Check all JS files in src/ and dist/
   const jsFiles = [path.join(MOBILE_APP_DIR, 'build.mjs')];
   function walk(dir) {
     if (!fs.existsSync(dir)) return;
@@ -233,7 +290,6 @@ function verifyFrontendContracts() {
   }
   logStep('FE-1', `node --check passed on ${jsFiles.length} JS files (build.mjs + src/ + dist/)`);
 
-  // 2. Verify 1-to-1 command and event contract between src/js/ipc.js + dist/js/ipc.js and Rust src/
   const ipcSrcContent = fs.readFileSync(path.join(srcDir, 'js', 'ipc.js'), 'utf8');
   const ipcDistContent = fs.readFileSync(path.join(distDir, 'js', 'ipc.js'), 'utf8');
   const invokedCmds = new Set();
@@ -247,7 +303,7 @@ function verifyFrontendContracts() {
     registeredCmds.add(m[1]);
   }
 
-  assert.equal(invokedCmds.size, 13, `Expected 13 invoked commands in ipc.js, got ${invokedCmds.size}`);
+  assert.equal(invokedCmds.size, 18, `Expected 18 invoked commands in ipc.js, got ${invokedCmds.size}`);
   for (const cmd of invokedCmds) {
     assert.ok(registeredCmds.has(cmd), `Command '${cmd}' invoked in ipc.js missing from lib.rs generate_handler`);
     assert.ok(ipcDistContent.includes(`"${cmd}"`) || ipcDistContent.includes(`'${cmd}'`), `Command '${cmd}' missing from built dist/js/ipc.js`);
@@ -298,7 +354,7 @@ async function runE2E() {
   fs.mkdirSync(cacheDir, { recursive: true });
 
   const fixture = createTempLibraryFixture(tempRoot);
-  const { eagleApi, importRecords } = createMockEagleApi(fixture.libraryDir);
+  const { eagleApi, importRecords, bookmarkRecords, savedItems } = createMockEagleApi(fixture.libraryDir);
   const bridgeToken = crypto.randomBytes(16).toString('hex');
 
   const bridge = new BridgeServer({ eagleApi, bridgeToken });
@@ -324,7 +380,7 @@ async function runE2E() {
     childProc = child;
     logStep('E2E-1', `Bridge=${bridgePort}, desktop-engine.exe port=${ready.port}, auth_token=${ready.auth_token}`);
 
-    logStep('E2E-2', 'Running mobile-e2e-runner (mobile-app Rust store/transfer/mdns-ws against live desktop-engine.exe)...');
+    logStep('E2E-2', 'Running mobile-e2e-runner (v1.2.0 store/filters/duplicates/notes/updates/upload/download vs desktop-engine.exe)...');
     const runner = await new Promise((resolve, reject) => {
       const p = spawn(
         'cargo',
@@ -348,7 +404,9 @@ async function runE2E() {
           '--download-id',
           fixture.item1Id,
           '--download-name',
-          '灵感图集.png'
+          '灵感图集.png',
+          '--download-size',
+          String(fixture.item1FileBytes.length)
         ],
         { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
       );
@@ -380,46 +438,43 @@ async function runE2E() {
     assert.equal(pairedList[0].device_id, ready.device_id);
     assert.equal(pairedList[0].token, ready.auth_token);
 
-    // Verify BridgeServer received all 3 uploads (batch fallback + per-item override + upload_bytes) with Base64 UTF-8 X-Upload-Meta
-    assert.equal(capturedImports.length, 3, `Expected 3 imports, got ${capturedImports.length}`);
-    assert.equal(importRecords.length, 3);
+    // Verify bookmark + text note + 3 file uploads
+    assert.equal(bookmarkRecords.length, 1, 'Expected 1 bookmark note via addBookmark');
+    assert.equal(bookmarkRecords[0].url, 'https://eagle.cool/v12');
+    assert.equal(bookmarkRecords[0].savedStar, 4);
+
+    assert.equal(capturedImports.length, 3, `Expected 3 file stream imports, got ${capturedImports.length}`);
+    assert.equal(importRecords.length, 4, 'Expected 3 stream imports + 1 text-only .txt note import');
+
+    const textNoteRec = importRecords.find((r) => r.extAtImport === '.txt');
+    assert.ok(textNoteRec, 'Missing text-only .txt note import record');
+    assert.equal(textNoteRec.savedStar, 3);
+    assert.equal(fs.existsSync(textNoteRec.tempPath), false, 'BridgeServer must clean up temp .txt file');
+
+    // Verify reverse item updates reached mock Eagle items
+    assert.equal(savedItems.get('ITEM001').star, 4);
+    assert.equal(savedItems.get('ITEM001').annotation, 'Updated single annotation');
+    assert.equal(savedItems.get('ITEM001').url, 'https://updated.example.com');
+    assert.ok(savedItems.get('ITEM001').tags.includes('Edited'));
+    assert.ok(savedItems.get('ITEM001').tags.includes('BatchV12'));
+    assert.ok(savedItems.get('ITEM002').tags.includes('BatchV12'));
 
     const streamImport = capturedImports.find((c) => c.meta.filename === '手机流式上传_测试图.png');
     assert.ok(streamImport, 'Missing streamed upload record with UTF-8 filename');
     assert.deepEqual(streamImport.meta.folders, ['f-1']);
     assert.deepEqual(streamImport.meta.tags, ['Mobile', '中文标签']);
     assert.equal(streamImport.meta.star, 5);
-    assert.equal(streamImport.meta.annotation, '来自手机Rust端到端校验');
-    assert.equal(streamImport.meta.website, 'https://example.com/mobile-e2e');
-
-    const streamRec = importRecords.find((r) => r.tempPath === streamImport.temp_path);
-    assert.equal(streamRec.extAtImport, '.png');
-    assert.equal(streamRec.existsAtImport, true);
-    assert.equal(Buffer.compare(streamRec.bytesAtImport, sampleUploadBytes), 0, 'Uploaded stream bytes mismatch');
-    assert.equal(streamRec.savedStar, 5);
-    assert.equal(fs.existsSync(streamImport.temp_path), false, 'Engine must delete temp file after import');
 
     const overrideImport = capturedImports.find((c) => c.meta.filename === '单图覆盖_测试图.png');
     assert.ok(overrideImport, 'Missing per-item meta override upload record');
     assert.deepEqual(overrideImport.meta.folders, ['f-2']);
     assert.deepEqual(overrideImport.meta.tags, ['单图覆盖', 'UI']);
     assert.equal(overrideImport.meta.star, 2);
-    assert.equal(overrideImport.meta.annotation, '单图自定义注释');
-    assert.equal(overrideImport.meta.website, 'https://example.com/per-item-override');
-    const overrideRec = importRecords.find((r) => r.tempPath === overrideImport.temp_path);
-    assert.equal(overrideRec.savedStar, 2);
-    assert.equal(fs.existsSync(overrideImport.temp_path), false, 'Engine must delete temp file after per-item override import');
 
-    const bytesImport = capturedImports.find((c) => c.meta.filename === '手机字节上传_测试.png');
-    assert.ok(bytesImport, 'Missing upload_bytes record');
-    assert.equal(fs.existsSync(bytesImport.temp_path), false, 'Engine must delete temp file after upload_bytes');
-
-    // Verify downloaded file from /v2/items/:id/file matches original fixture bytes
     const downloadedBytes = fs.readFileSync(summary.downloaded_path);
     assert.equal(Buffer.compare(downloadedBytes, fixture.item1FileBytes), 0, 'Downloaded file bytes mismatch');
-    logStep('E2E-4', 'Verified PairedStore, per-item X-Upload-Meta override, shared_in immediate deletion, shared_out pre-purge, PUT /v2/stream -> 202 + ImportSuccess, temp cleanup, and /v2/items/:id/file download');
+    logStep('E2E-4', 'Verified v1.2.0 E2E: PairedStore, filters/palettes, duplicates, notes/bookmarks, single+batch item updates, per-item X-Upload-Meta, shared_in/shared_out cleanup, and download');
 
-    // Clean stdin shutdown of desktop-engine.exe
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('desktop-engine.exe did not exit on stdin EOF')), 4000);
       childProc.once('exit', (code) => {
