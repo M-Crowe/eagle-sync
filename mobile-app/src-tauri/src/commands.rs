@@ -1,0 +1,236 @@
+use crate::android_bridge::{
+    self, InboundSharePayload, ShareOutResult, StagedFile,
+};
+use crate::mdns::{DiscoveredDevice, NetworkManager, EVENT_DEVICE_RECONNECTED};
+use crate::store::{now_ms, PairedDevice, PairedStore};
+use crate::transfer::{
+    self, DownloadItemInput, UploadBatchResult, UploadFileInput, UploadFileResult, UploadMetaInput,
+};
+use core_protocol::{LibraryMeta, PagedItemsResponse};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+pub struct AppCore {
+    pub store: Arc<PairedStore>,
+    pub network: Arc<NetworkManager>,
+    pub http: reqwest::Client,
+}
+
+fn require_device(store: &PairedStore, device_id: &str) -> Result<PairedDevice, String> {
+    store
+        .get(device_id)
+        .ok_or_else(|| format!("device '{}' is not paired", device_id))
+}
+
+#[tauri::command]
+pub async fn get_paired_devices(state: State<'_, AppCore>) -> Result<Vec<PairedDevice>, String> {
+    Ok(state.store.list())
+}
+
+#[tauri::command]
+pub async fn discover_devices(
+    app: AppHandle,
+    state: State<'_, AppCore>,
+) -> Result<Vec<DiscoveredDevice>, String> {
+    Ok(state.network.discover_devices(&app).await)
+}
+
+#[tauri::command]
+pub async fn pair_and_connect(
+    app: AppHandle,
+    state: State<'_, AppCore>,
+    ip: String,
+    port: u16,
+    token: String,
+) -> Result<PairedDevice, String> {
+    let clean_ip = ip.trim().to_string();
+    let clean_token = token.trim().to_string();
+    if clean_ip.is_empty() {
+        return Err("IP address cannot be empty".to_string());
+    }
+    if port == 0 {
+        return Err("Port must be greater than 0".to_string());
+    }
+    if clean_token.is_empty() {
+        return Err("Pairing token cannot be empty".to_string());
+    }
+
+    let info = transfer::ping_device(&state.http, &clean_ip, port, &clean_token).await?;
+    let device = PairedDevice {
+        device_id: info.device_id,
+        device_name: info.device_name,
+        last_ip: clean_ip,
+        port,
+        token: clean_token,
+        library_name: info.library_name,
+        last_seen_ms: now_ms(),
+    };
+
+    state.store.upsert(device.clone())?;
+    state.network.ensure_ws_connected(app, device.clone()).await;
+    Ok(device)
+}
+
+#[tauri::command]
+pub async fn connect_saved_device(
+    app: AppHandle,
+    state: State<'_, AppCore>,
+    device_id: String,
+) -> Result<PairedDevice, String> {
+    let saved = require_device(&state.store, &device_id)?;
+
+    let mut candidate_ip = saved.last_ip.clone();
+    let mut candidate_port = saved.port;
+    let mut ping_res =
+        transfer::ping_device(&state.http, &candidate_ip, candidate_port, &saved.token).await;
+
+    if ping_res.is_err() {
+        if let Some(discovered) = state.network.find_discovered(&device_id) {
+            if discovered.ip != candidate_ip || discovered.port != candidate_port {
+                if let Ok(info) = transfer::ping_device(
+                    &state.http,
+                    &discovered.ip,
+                    discovered.port,
+                    &saved.token,
+                )
+                .await
+                {
+                    candidate_ip = discovered.ip;
+                    candidate_port = discovered.port;
+                    ping_res = Ok(info);
+                }
+            }
+        }
+    }
+
+    let info = ping_res?;
+    let endpoint_changed = candidate_ip != saved.last_ip || candidate_port != saved.port;
+    let updated = PairedDevice {
+        device_id: saved.device_id,
+        device_name: if info.device_name.trim().is_empty() {
+            saved.device_name
+        } else {
+            info.device_name
+        },
+        last_ip: candidate_ip,
+        port: candidate_port,
+        token: saved.token,
+        library_name: if info.library_name.trim().is_empty() {
+            saved.library_name
+        } else {
+            info.library_name
+        },
+        last_seen_ms: now_ms(),
+    };
+
+    state.store.upsert(updated.clone())?;
+    if endpoint_changed {
+        let _ = app.emit(EVENT_DEVICE_RECONNECTED, &updated);
+    }
+    state
+        .network
+        .ensure_ws_connected(app, updated.clone())
+        .await;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn remove_paired_device(
+    state: State<'_, AppCore>,
+    device_id: String,
+) -> Result<(), String> {
+    state.network.disconnect_ws(&device_id).await;
+    state.store.remove(&device_id)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn fetch_library_meta(
+    state: State<'_, AppCore>,
+    device_id: String,
+) -> Result<LibraryMeta, String> {
+    let device = require_device(&state.store, &device_id)?;
+    let meta = transfer::fetch_library_meta(&state.http, &device).await?;
+    if !meta.library_name.trim().is_empty() && meta.library_name != device.library_name {
+        let _ = state.store.update_network_info(
+            &device_id,
+            &device.last_ip,
+            device.port,
+            Some(&meta.library_name),
+        );
+    }
+    Ok(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn fetch_items(
+    state: State<'_, AppCore>,
+    device_id: String,
+    q: Option<String>,
+    folder: Option<String>,
+    tag: Option<String>,
+    unfiled: Option<bool>,
+    page: Option<usize>,
+    limit: Option<usize>,
+) -> Result<PagedItemsResponse, String> {
+    let device = require_device(&state.store, &device_id)?;
+    transfer::fetch_items(&state.http, &device, q, folder, tag, unfiled, page, limit).await
+}
+
+#[tauri::command]
+pub async fn upload_files(
+    app: AppHandle,
+    state: State<'_, AppCore>,
+    device_id: String,
+    files: Vec<UploadFileInput>,
+    meta: UploadMetaInput,
+) -> Result<UploadBatchResult, String> {
+    let device = require_device(&state.store, &device_id)?;
+    transfer::upload_files(&app, &state.http, &device, files, meta).await
+}
+
+#[tauri::command]
+pub async fn upload_bytes(
+    app: AppHandle,
+    state: State<'_, AppCore>,
+    device_id: String,
+    filename: String,
+    bytes_base64: String,
+    meta: UploadMetaInput,
+) -> Result<UploadFileResult, String> {
+    let device = require_device(&state.store, &device_id)?;
+    transfer::upload_bytes(&app, &state.http, &device, filename, bytes_base64, meta).await
+}
+
+#[tauri::command]
+pub async fn download_and_share_items(
+    app: AppHandle,
+    state: State<'_, AppCore>,
+    device_id: String,
+    items: Vec<DownloadItemInput>,
+) -> Result<ShareOutResult, String> {
+    let device = require_device(&state.store, &device_id)?;
+    let cache_dir = transfer::resolve_cache_dir(&app);
+    let paths =
+        transfer::download_items_to_cache(&app, &state.http, &device, &cache_dir, items).await?;
+    android_bridge::share_files(&app, paths).await
+}
+
+#[tauri::command]
+pub async fn cleanup_staged_files(app: AppHandle, paths: Vec<String>) -> Result<usize, String> {
+    let cache_dir = transfer::resolve_cache_dir(&app);
+    Ok(transfer::cleanup_staged_files_in_dir(&cache_dir, &paths).await)
+}
+
+#[tauri::command]
+pub async fn pick_media_files(app: AppHandle) -> Result<Vec<StagedFile>, String> {
+    android_bridge::pick_media_files(&app).await
+}
+
+#[tauri::command]
+pub async fn consume_pending_inbound(
+    app: AppHandle,
+) -> Result<Option<InboundSharePayload>, String> {
+    android_bridge::consume_pending_inbound(&app).await
+}

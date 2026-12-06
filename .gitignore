@@ -1,0 +1,36 @@
+# Rust / Cargo build outputs
+**/target/
+**/*.rs.bk
+
+# Node / JS dependencies
+**/node_modules/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Android / Gradle / NDK build artifacts
+mobile-app/src-tauri/gen/android/.gradle/
+mobile-app/src-tauri/gen/android/build/
+mobile-app/src-tauri/gen/android/**/build/
+mobile-app/src-tauri/gen/android/app/src/main/jniLibs/
+mobile-app/src-tauri/gen/android/local.properties
+mobile-app/src-tauri/gen/android/.cxx/
+
+# Packaged binaries & keystores
+*.apk
+*.apk.idsig
+*.aab
+*.exe
+*.dll
+*.so
+*.dylib
+*.keystore
+*.jks
+eagle-plugin/bin/
+
+# OS / Editor / Temp files
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+tmp/

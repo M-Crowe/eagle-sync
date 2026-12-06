@@ -1,0 +1,17 @@
+{
+  "name": "eagle-sync-mobile",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Eagle Sync v2 ultra-lightweight mobile UI for Tauri 2.0 Mobile",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node --check build.mjs && node --check src/js/app.js && node --check src/js/ipc.js && node --check src/js/qr.js && node --check src/js/state.js && node --check dist/js/app.js && node --check dist/js/ipc.js && node --check dist/js/qr.js && node --check dist/js/state.js && node --check dist/vendor/qr-decode.js"
+  },
+  "dependencies": {
+    "qr": "^0.5.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0"
+  }
+}

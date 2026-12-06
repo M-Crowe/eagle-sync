@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "mobile-e2e-runner",
+  "version": "0.1.0",
+  "identifier": "com.eaglesync.e2e",
+  "build": {
+    "frontendDist": "../../mobile-app/dist"
+  },
+  "bundle": {
+    "icon": [
+      "../../mobile-app/src-tauri/icons/icon.ico"
+    ]
+  }
+}

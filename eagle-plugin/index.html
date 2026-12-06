@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Eagle Sync</title>
+  <link rel="stylesheet" href="./desktop/styles.css" />
+</head>
+<body>
+  <div class="station-shell">
+    <!-- Top: Library Name + Status + Settings Icon -->
+    <header class="station-header">
+      <div class="status-pill" title="服务状态与当前 Eagle 资源库">
+        <span id="serviceDot" class="status-dot is-starting"></span>
+        <span id="libraryNameValue" class="lib-name">读取中…</span>
+        <span id="clientChip" class="client-chip" hidden>0 在线</span>
+      </div>
+
+      <button id="openSettingsBtn" class="icon-btn" type="button" title="连接与引擎设置" aria-label="打开设置">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+    </header>
+
+    <!-- Center: QR Code & 6-Char Pairing Code -->
+    <main class="qr-section">
+      <div class="qr-card inactive" id="qrFrame">
+        <img id="qrImage" alt="配对二维码" />
+        <div id="qrPlaceholder" class="qr-placeholder">引擎启动中…</div>
+      </div>
+
+      <button id="mainPairingCodeBtn" class="pairing-code-chip" type="button" title="点击复制配对码">
+        <span class="pairing-label">配对码</span>
+        <span id="mainTokenValue" class="pairing-value mono">------</span>
+      </button>
+
+      <p class="qr-caption">手机扫码或输入配对码连接，最小化保持后台运行</p>
+    </main>
+
+    <!-- Bottom: Latest 5 Transfer Logs -->
+    <section class="recent-section">
+      <div class="recent-header">
+        <span>最近传输</span>
+        <span id="uploadCountBadge" class="recent-count" hidden>0 项</span>
+      </div>
+
+      <p id="logEmpty" class="recent-empty">暂无传输记录</p>
+      <ul id="logList" class="recent-list" hidden></ul>
+    </section>
+
+    <!-- Settings Overlay Drawer -->
+    <div id="settingsOverlay" class="settings-overlay" hidden>
+      <div class="settings-backdrop" id="settingsBackdrop"></div>
+      <aside class="settings-drawer" role="dialog" aria-modal="true" aria-label="连接与引擎设置">
+        <div class="drawer-header">
+          <div class="drawer-title-group">
+            <h2>连接设置</h2>
+            <span id="portPill" class="port-pill">端口 --</span>
+          </div>
+          <button id="closeSettingsBtn" class="icon-btn" type="button" aria-label="关闭设置">✕</button>
+        </div>
+
+        <div class="drawer-body">
+          <div class="field-group">
+            <label for="nicSelect">局域网网卡 IP</label>
+            <div class="row">
+              <select id="nicSelect" class="control"></select>
+              <button id="refreshNicBtn" class="btn btn-ghost-box" type="button" title="刷新网卡">↻</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label>配对码 (6 位)</label>
+            <div class="row">
+              <div id="tokenDisplay" class="token-pill mono">------</div>
+              <button id="copyTokenBtn" class="btn btn-secondary" type="button">复制</button>
+              <button id="refreshTokenBtn" class="btn btn-danger" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="pairingUrlInput">访问链接</label>
+            <div class="row">
+              <input id="pairingUrlInput" class="control mono" type="text" readonly />
+              <button id="copyUrlBtn" class="btn btn-secondary" type="button">复制</button>
+            </div>
+          </div>
+
+          <div class="drawer-actions">
+            <button id="restartEngineBtn" class="btn btn-secondary" type="button">重启引擎</button>
+            <button id="minimizeBtn" class="btn btn-secondary" type="button">最小化到后台</button>
+          </div>
+
+          <div class="drawer-footer">
+            <span id="serviceStateText" class="service-text">引擎启动中</span>
+            <button id="toggleServerBtn" class="btn btn-primary" type="button">停止引擎</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="./desktop/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,78 @@
+# Eagle Sync
+
+局域网高速双向同步工具，连接 **Android 手机端（Tauri 2.0 Mobile）** 与 **桌面端 Eagle 4.0 资源库（Rust Sidecar + 极薄插件桥）**。
+
+核心目标：**榨干局域网带宽实现原图双向高速传输**，并打通 Android 原生系统双向分享闭环（相册 / 小红书 / 浏览器分享入 Eagle；手机浏览电脑 Eagle 图库并秒拉原图转发微信等 App）。
+
+---
+
+## 架构概览
+
+```text
+eagle-sync/
+├── Cargo.toml           # Rust Workspace（管理 core-protocol & desktop-engine）
+├── core-protocol/       # 共享协议层（serde 数据契约、HTTP 头常量、WsEvent）
+├── desktop-engine/      # 桌面端 Rust Sidecar（Axum 二进制流传输、mDNS 广播、只读图库索引）
+├── eagle-plugin/        # 极薄 Eagle 4.0 插件（127.0.0.1 回环桥接 API、Sidecar 守护、深色窄卡片）
+├── mobile-app/          # Tauri 2.0 Mobile（Rust 并发传输 + 极简深色 UI + Kotlin 双向系统分享桥）
+└── scripts/             # 端到端协议与集成验证脚本
+```
+
+### 数据安全红线
+
+- **只读与写操作彻底隔离**：
+  - 浏览图库、搜索、缩略图与原图流（`GET /v2/items*`）由 `desktop-engine` 以只读方式扫描 `<library>.library/images/*.info/metadata.json` 并通过零拷贝 / `Range` 流式输出，绕过 Electron 瓶颈；
+  - 所有写入/修改操作（导入素材、修改元数据、添加书签）严格经由回环桥接调用 Eagle 4.0 官方插件 API（`eagle.item.addFromPath`、`item.save()` 等），绝不直接改写 `.library` 下的 `metadata.json`。
+- **手机端零残留缓存**：上传入站的临时副本在传输确认后立即从 App 私有缓存 `shared_in/` 删除；转发分享拉取的 `shared_out/` 临时文件会在下次分享前、切回前台 10 秒后与退出应用时自动清理，且绝不擅自写入手机系统相册。
+
+---
+
+## 版本演进
+
+### `v1.1.0`（基础架构里程碑）
+- Rust `core-protocol` + `desktop-engine` Sidecar（`PUT /v2/stream` 原始二进制流直传 + Base64 UTF-8 `X-Upload-Meta`、`stdin` EOF 防僵尸退出、mDNS `_eaglesync._tcp.local.` 广播）。
+- `eagle-plugin` 极薄回环桥（`/internal/meta`、`/internal/import`、`/internal/item/update`）与极简深色窄卡片 UI。
+- `mobile-app` Tauri 2.0 Android 客户端（并发上传/拉取、设备抽屉与扫码配对、单张素材独立编辑、双视图长按多选、Android 原生返回栈、深色自定义图标，单 `arm64-v8a` Release APK ~8.78 MB）。
+
+---
+
+## 快速构建
+
+### 1. 桌面端 Sidecar 与 Eagle 插件
+
+```powershell
+# 编译桌面端 Rust 引擎并放入插件 bin 目录
+cargo build --release -p desktop-engine
+Copy-Item target\release\desktop-engine.exe eagle-plugin\bin\win32-x64\desktop-engine.exe -Force
+
+# 安装 Eagle 插件依赖
+cd eagle-plugin
+npm install
+```
+
+打开 Eagle 4.0 → **插件** → **开发者选项** → **导入本地插件**，选择 `eagle-sync/eagle-plugin` 即可运行。
+
+### 2. Android 移动端（纯 CLI 构建）
+
+环境要求：Rust (`aarch64-linux-android` target)、Node.js、JDK 21（Gradle 8.x 兼容）、Android SDK & NDK。
+
+```powershell
+cd mobile-app
+npm install
+npm run build
+
+# 编译带 custom-protocol 的 arm64-v8a Release 动态库
+cd src-tauri
+cargo build --release --target aarch64-linux-android --features custom-protocol
+Copy-Item target\aarch64-linux-android\release\libeagle_sync_mobile_lib.so gen\android\app\src\main\jniLibs\arm64-v8a\libeagle_sync_mobile_lib.so -Force
+
+# Gradle 打包并签名（Windows 路径与 OneDrive 优化已在 gradle.properties 中配置）
+cd gen\android
+.\gradlew.bat assembleArm64Release -x rustBuildArm64Release --no-daemon
+```
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。

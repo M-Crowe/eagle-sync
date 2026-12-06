@@ -1,0 +1,29 @@
+{
+  "id": "eagle-sync-v2",
+  "version": "2.0.0",
+  "platform": "all",
+  "arch": "all",
+  "name": "Eagle Sync",
+  "logo": "/logo.png",
+  "keywords": [
+    "sync",
+    "airdrop",
+    "mobile",
+    "upload",
+    "lan",
+    "eagle-sync"
+  ],
+  "devTools": false,
+  "main": {
+    "url": "index.html",
+    "width": 348,
+    "height": 580,
+    "minWidth": 320,
+    "minHeight": 480,
+    "resizable": true,
+    "frame": true,
+    "backgroundColor": "#141416",
+    "multiple": false,
+    "runAfterInstall": false
+  }
+}
