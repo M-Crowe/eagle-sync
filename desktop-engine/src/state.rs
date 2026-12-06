@@ -2,11 +2,13 @@ use crate::config::{save_config, EngineConfig};
 use crate::index::LibraryIndex;
 use crate::mdns::MdnsAdvertiser;
 use core_protocol::{
-    CreateNoteRequest, InternalImportRequest, InternalImportResponse, InternalMetaResponse,
-    InternalUpdateItemRequest, LibraryMeta, UpdateItemResponse, UploadMeta, WsEvent,
-    HEADER_BRIDGE_TOKEN,
+    CreateNoteRequest, FolderNode, InternalImportRequest, InternalImportResponse,
+    InternalMetaResponse, InternalUpdateItemRequest, LibraryMeta, UpdateItemResponse, UploadMeta,
+    WsEvent, HEADER_BRIDGE_TOKEN,
 };
-use std::path::PathBuf;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,8 +130,30 @@ impl AppState {
             .map_err(|e| format!("invalid /internal/meta JSON: {}", e))
     }
 
+    pub async fn fetch_merged_bridge_meta(&self) -> Result<InternalMetaResponse, String> {
+        let mut meta = self.fetch_bridge_meta().await?;
+        let lib_path = if !meta.library_path.trim().is_empty() {
+            Some(meta.library_path.clone())
+        } else {
+            self.library_path.read().await.clone()
+        };
+
+        if let Some(path_str) = lib_path.filter(|s| !s.trim().is_empty()) {
+            let disk_path = PathBuf::from(path_str);
+            let disk_folders =
+                tokio::task::spawn_blocking(move || read_folders_from_library_metadata(&disk_path))
+                    .await
+                    .unwrap_or_default();
+            if !disk_folders.is_empty() {
+                meta.folders = merge_folder_trees(meta.folders, disk_folders);
+            }
+        }
+
+        Ok(meta)
+    }
+
     pub async fn broadcast_meta_update(&self) {
-        if let Ok(meta) = self.fetch_bridge_meta().await {
+        if let Ok(meta) = self.fetch_merged_bridge_meta().await {
             let new_name = if meta.library_name.trim().is_empty() {
                 "Eagle Library".to_string()
             } else {
@@ -234,7 +258,7 @@ impl AppState {
         &self,
         broadcast_events: bool,
     ) -> Result<(InternalMetaResponse, usize), String> {
-        let meta = self.fetch_bridge_meta().await?;
+        let meta = self.fetch_merged_bridge_meta().await?;
         let new_name = if meta.library_name.trim().is_empty() {
             "Eagle Library".to_string()
         } else {
@@ -357,5 +381,214 @@ pub async fn run_import_worker(state: Arc<AppState>, mut rx: mpsc::Receiver<Impo
                 });
             }
         }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawLibraryMetadataFile {
+    folders: Vec<RawFolderNode>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawFolderNode {
+    id: String,
+    name: String,
+    icon: String,
+    #[serde(alias = "iconColor")]
+    icon_color: String,
+    children: Vec<RawFolderNode>,
+}
+
+impl RawFolderNode {
+    fn into_folder_node(self) -> Option<FolderNode> {
+        let id = self.id.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let name = if self.name.trim().is_empty() {
+            "Untitled Folder".to_string()
+        } else {
+            self.name
+        };
+        let children = self
+            .children
+            .into_iter()
+            .filter_map(Self::into_folder_node)
+            .collect();
+        Some(FolderNode {
+            id,
+            name,
+            icon: self.icon,
+            icon_color: self.icon_color,
+            children,
+        })
+    }
+}
+
+pub fn read_folders_from_library_metadata(library_path: &Path) -> Vec<FolderNode> {
+    let meta_path = library_path.join("metadata.json");
+    let Ok(bytes) = std::fs::read(&meta_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<RawLibraryMetadataFile>(&bytes) else {
+        return Vec::new();
+    };
+    parsed
+        .folders
+        .into_iter()
+        .filter_map(RawFolderNode::into_folder_node)
+        .collect()
+}
+
+fn collect_folder_ids(folders: &[FolderNode], out: &mut HashSet<String>) {
+    for folder in folders {
+        if !folder.id.trim().is_empty() {
+            out.insert(folder.id.clone());
+        }
+        collect_folder_ids(&folder.children, out);
+    }
+}
+
+fn index_fallback_nodes<'a>(folders: &'a [FolderNode], map: &mut HashMap<&'a str, &'a FolderNode>) {
+    for folder in folders {
+        if !folder.id.trim().is_empty() {
+            map.entry(folder.id.as_str()).or_insert(folder);
+        }
+        index_fallback_nodes(&folder.children, map);
+    }
+}
+
+fn prune_existing_subtree(node: FolderNode, seen_ids: &mut HashSet<String>) -> Option<FolderNode> {
+    if node.id.trim().is_empty() || !seen_ids.insert(node.id.clone()) {
+        return None;
+    }
+    let children = node
+        .children
+        .into_iter()
+        .filter_map(|child| prune_existing_subtree(child, seen_ids))
+        .collect();
+    Some(FolderNode {
+        id: node.id,
+        name: node.name,
+        icon: node.icon,
+        icon_color: node.icon_color,
+        children,
+    })
+}
+
+fn merge_existing_node(
+    node: &mut FolderNode,
+    fallback_map: &HashMap<&str, &FolderNode>,
+    seen_ids: &mut HashSet<String>,
+) {
+    if let Some(fb) = fallback_map.get(node.id.as_str()) {
+        if node.name.trim().is_empty() && !fb.name.trim().is_empty() {
+            node.name = fb.name.clone();
+        }
+        if node.icon.trim().is_empty() && !fb.icon.trim().is_empty() {
+            node.icon = fb.icon.clone();
+        }
+        if node.icon_color.trim().is_empty() && !fb.icon_color.trim().is_empty() {
+            node.icon_color = fb.icon_color.clone();
+        }
+        for child in &mut node.children {
+            merge_existing_node(child, fallback_map, seen_ids);
+        }
+        for fb_child in &fb.children {
+            if !seen_ids.contains(&fb_child.id) {
+                if let Some(pruned) = prune_existing_subtree(fb_child.clone(), seen_ids) {
+                    node.children.push(pruned);
+                }
+            }
+        }
+    } else {
+        for child in &mut node.children {
+            merge_existing_node(child, fallback_map, seen_ids);
+        }
+    }
+}
+
+/// Merge read-only `metadata.json` folders into bridge folders without duplicating existing IDs.
+pub fn merge_folder_trees(mut primary: Vec<FolderNode>, fallback: Vec<FolderNode>) -> Vec<FolderNode> {
+    if fallback.is_empty() {
+        return primary;
+    }
+    if primary.is_empty() {
+        return fallback;
+    }
+
+    let mut seen_ids = HashSet::new();
+    collect_folder_ids(&primary, &mut seen_ids);
+
+    let mut fallback_map = HashMap::new();
+    index_fallback_nodes(&fallback, &mut fallback_map);
+
+    for node in &mut primary {
+        merge_existing_node(node, &fallback_map, &mut seen_ids);
+    }
+
+    for fb_root in fallback {
+        if !seen_ids.contains(&fb_root.id) {
+            if let Some(pruned) = prune_existing_subtree(fb_root, &mut seen_ids) {
+                primary.push(pruned);
+            }
+        }
+    }
+
+    primary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_metadata_folders_merge_missing_roots_and_children() {
+        let tmp =
+            std::env::temp_dir().join(format!("eaglesync-meta-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("metadata.json"),
+            r#"{"folders":[{"id":"f-1","name":"手机相册","icon":"","iconColor":"blue","children":[{"id":"f-1-1","name":"2026年上半年","children":[],"iconColor":"blue"},{"id":"f-1-2","name":"2026年下半年","children":[],"iconColor":"purple"}]},{"id":"MX9VLO0A4DKMA","name":"二次元插画","children":[{"id":"MX9VLO0A4CHILD","name":"草稿","children":[],"iconColor":"yellow"}],"iconColor":"green"}]}"#,
+        )
+        .unwrap();
+
+        let disk_folders = read_folders_from_library_metadata(&tmp);
+        assert_eq!(disk_folders.len(), 2);
+        assert_eq!(disk_folders[1].id, "MX9VLO0A4DKMA");
+        assert_eq!(disk_folders[1].name, "二次元插画");
+        assert_eq!(disk_folders[1].icon_color, "green");
+
+        // Bridge returned f-1 with only f-1-1, missing f-1-2 and root MX9VLO0A4DKMA.
+        let bridge_folders = vec![FolderNode {
+            id: "f-1".to_string(),
+            name: "手机相册".to_string(),
+            icon: String::new(),
+            icon_color: String::new(),
+            children: vec![FolderNode {
+                id: "f-1-1".to_string(),
+                name: "2026年上半年".to_string(),
+                icon: String::new(),
+                icon_color: "#3B82F6".to_string(),
+                children: vec![],
+            }],
+        }];
+
+        let merged = merge_folder_trees(bridge_folders, disk_folders);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "f-1");
+        assert_eq!(merged[0].icon_color, "blue");
+        assert_eq!(merged[0].children.len(), 2);
+        assert_eq!(merged[0].children[0].icon_color, "#3B82F6");
+        assert_eq!(merged[0].children[1].id, "f-1-2");
+        assert_eq!(merged[0].children[1].name, "2026年下半年");
+        assert_eq!(merged[1].id, "MX9VLO0A4DKMA");
+        assert_eq!(merged[1].name, "二次元插画");
+        assert_eq!(merged[1].children[0].id, "MX9VLO0A4CHILD");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

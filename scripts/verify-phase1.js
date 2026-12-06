@@ -110,6 +110,26 @@ function createTempLibraryFixture(baseDir) {
   const libraryDir = path.join(baseDir, 'Test 相片.library');
   const imagesDir = path.join(libraryDir, 'images');
   fs.mkdirSync(imagesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(libraryDir, 'metadata.json'),
+    JSON.stringify({
+      folders: [
+        {
+          id: 'f-1',
+          name: 'UI 灵感',
+          iconColor: '#3B82F6',
+          children: [{ id: 'f-1-1', name: '移动端', iconColor: '#22C55E', children: [] }]
+        },
+        {
+          id: 'MX9VLO0A4DKMA',
+          name: '二次元插画',
+          iconColor: 'green',
+          children: []
+        }
+      ]
+    }),
+    'utf8'
+  );
 
   // Item 1: active item with folder, Chinese + ASCII tags, annotation, thumbnail, and original file
   const item1Id = 'ITEM001';
@@ -552,9 +572,11 @@ async function run() {
     assert.equal(metaRes.status, 200);
     const metaJson = await metaRes.json();
     assert.equal(metaJson.library_name, 'Test 相片');
-    assert.equal(metaJson.folders.length, 1);
+    assert.equal(metaJson.folders.length, 2);
     assert.equal(metaJson.folders[0].id, 'f-1');
     assert.equal(metaJson.folders[0].children[0].id, 'f-1-1');
+    assert.equal(metaJson.folders[1].id, 'MX9VLO0A4DKMA');
+    assert.equal(metaJson.folders[1].name, '二次元插画');
     assert.equal(metaJson.tags[0].name, 'UI');
 
     const localStatusUnauth = await fetch(`${baseUrl}/v2/local/status`);

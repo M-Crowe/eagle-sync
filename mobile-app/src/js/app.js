@@ -195,6 +195,10 @@ let qrScanner = null;
 let obQrScanner = null;
 let queueIdSeq = 0;
 let lastRootBackAt = 0;
+let lastMetaSyncAt = 0;
+let metaSyncInFlight = null;
+let metaSyncDeviceId = '';
+const attemptedMissingFolderIds = new Set();
 
 function createFolderSvgEl(iconColor = '') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -1290,6 +1294,17 @@ async function loadLibraryItems(reset = false) {
     if (state.libHasMore) {
       state.libPage += 1;
     }
+    const missingFromItems = [];
+    for (const it of list) {
+      for (const fid of it?.folders || []) {
+        if (fid && !state.folderMap.has(fid) && !attemptedMissingFolderIds.has(fid)) {
+          missingFromItems.push(fid);
+        }
+      }
+    }
+    if (missingFromItems.length > 0) {
+      ensureMetaSyncedForMissingFolders(missingFromItems);
+    }
   } catch (err) {
     showToast(`加载图库失败: ${err?.message || err}`);
   } finally {
@@ -1572,13 +1587,19 @@ function renderItemMetaSheet() {
     empty.textContent = state.itemMetaMode === 'lib-batch' ? '未更改文件夹' : '未指定文件夹';
     els.itemMetaFolderChips.appendChild(empty);
   } else {
+    const unknownFids = [];
     for (const fid of eff.folders) {
+      const resolvedName = state.folderMap.get(fid);
+      if (!resolvedName && !attemptedMissingFolderIds.has(fid)) {
+        unknownFids.push(fid);
+      }
       const chip = document.createElement('button');
       chip.className = 'item-chip';
       chip.type = 'button';
       chip.appendChild(createFolderSvgEl(state.folderColorMap.get(fid) || ''));
       const txt = document.createElement('span');
-      txt.textContent = `${state.folderMap.get(fid) || fid} ×`;
+      const label = resolvedName || (attemptedMissingFolderIds.has(fid) ? '未知文件夹' : '加载中...');
+      txt.textContent = `${label} ×`;
       chip.appendChild(txt);
       chip.addEventListener('click', () => {
         if (isLib) {
@@ -1593,6 +1614,9 @@ function renderItemMetaSheet() {
         }
       });
       els.itemMetaFolderChips.appendChild(chip);
+    }
+    if (unknownFids.length > 0) {
+      ensureMetaSyncedForMissingFolders(unknownFids);
     }
   }
 
@@ -1874,31 +1898,71 @@ async function connectSaved(deviceId) {
   }
 }
 
-async function syncLibraryMeta(deviceId) {
-  if (!deviceId) return;
-  try {
-    const meta = await api.fetchLibraryMeta(deviceId);
-    if (meta) {
-      state.libraryMeta = {
-        library_name: meta.library_name || '',
-        folders: Array.isArray(meta.folders) ? meta.folders : [],
-        tags: Array.isArray(meta.tags) ? [...meta.tags].sort((a, b) => (b.count || 0) - (a.count || 0)) : []
-      };
-      state.folderColorMap = new Map();
-      state.folderParentMap = new Map();
-      state.folderMap = buildFolderMap(
-        state.libraryMeta.folders,
-        new Map(),
-        state.folderColorMap,
-        state.folderParentMap
-      );
-      renderCapsule();
-      renderStickyPills();
-      renderLibraryFilters();
-    }
-  } catch {
-    // keep cached capsule
+function applyFolderLookups(folders) {
+  state.folderColorMap = new Map();
+  state.folderParentMap = new Map();
+  state.folderMap = buildFolderMap(
+    Array.isArray(folders) ? folders : [],
+    new Map(),
+    state.folderColorMap,
+    state.folderParentMap
+  );
+  attemptedMissingFolderIds.clear();
+  renderCapsule();
+  renderStickyPills();
+  renderLibraryFilters();
+  if (!els.itemMetaSheet.hidden) renderItemMetaSheet();
+  if (!els.folderSheet.hidden) {
+    expandAncestorsForSelected(getSelectedFolderSetForMode());
+    renderFolderTree();
   }
+}
+
+function ensureMetaSyncedForMissingFolders(fids) {
+  const dev = getActiveDevice();
+  if (!dev || !state.connected || !fids?.length) return;
+  syncLibraryMeta(dev.device_id).then((ok) => {
+    if (!ok) return;
+    let added = false;
+    for (const fid of fids) {
+      if (!state.folderMap.has(fid)) {
+        attemptedMissingFolderIds.add(fid);
+        added = true;
+      }
+    }
+    if (added && !els.itemMetaSheet.hidden) renderItemMetaSheet();
+  });
+}
+
+async function syncLibraryMeta(deviceId) {
+  if (!deviceId) return false;
+  if (metaSyncInFlight && metaSyncDeviceId === deviceId) {
+    return metaSyncInFlight;
+  }
+  metaSyncDeviceId = deviceId;
+  metaSyncInFlight = (async () => {
+    try {
+      const meta = await api.fetchLibraryMeta(deviceId);
+      if (meta) {
+        state.libraryMeta = {
+          library_name: meta.library_name || '',
+          folders: Array.isArray(meta.folders) ? meta.folders : [],
+          tags: Array.isArray(meta.tags) ? [...meta.tags].sort((a, b) => (b.count || 0) - (a.count || 0)) : []
+        };
+        lastMetaSyncAt = Date.now();
+        applyFolderLookups(state.libraryMeta.folders);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (metaSyncDeviceId === deviceId) {
+        metaSyncInFlight = null;
+      }
+    }
+  })();
+  return metaSyncInFlight;
 }
 
 /* ---------- QR Scanner ---------- */
@@ -2029,6 +2093,9 @@ function openFolderSheet(mode) {
   els.sheetBackdrop.hidden = false;
   els.folderSheet.hidden = false;
   renderFolderTree();
+  if (state.libraryMeta.folders.length === 0 && state.connected && state.activeDeviceId) {
+    syncLibraryMeta(state.activeDeviceId);
+  }
 }
 
 function renderFolderTree() {
@@ -2585,9 +2652,8 @@ function handleWsEvent(ev) {
           ? [...data.tags].sort((a, b) => (b.count || 0) - (a.count || 0))
           : state.libraryMeta.tags
       };
-      state.folderMap = buildFolderMap(state.libraryMeta.folders);
-      renderCapsule();
-      renderStickyPills();
+      lastMetaSyncAt = Date.now();
+      applyFolderLookups(state.libraryMeta.folders);
       break;
     case 'library_switched':
       state.libraryMeta.library_name = data.library_name || state.libraryMeta.library_name;
@@ -3248,6 +3314,14 @@ function bindDomEvents() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       checkPendingInbound();
+      if (state.connected && state.activeDeviceId) {
+        const hasMissingFolders =
+          state.libItems.some((it) => Array.isArray(it?.folders) && it.folders.some((fid) => fid && !state.folderMap.has(fid))) ||
+          state.sticky.folders.some((fid) => fid && !state.folderMap.has(fid));
+        if (hasMissingFolders || Date.now() - lastMetaSyncAt >= 10000) {
+          syncLibraryMeta(state.activeDeviceId);
+        }
+      }
     }
   });
 }
