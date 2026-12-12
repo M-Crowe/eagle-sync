@@ -2,6 +2,7 @@
 name = "eagle-sync-mobile"
 version = "1.3.0"
 edition = "2021"
+authors = ["mcrowe"]
 description = "Eagle Sync 2.0 Mobile client built with Tauri 2.0"
 
 [workspace]

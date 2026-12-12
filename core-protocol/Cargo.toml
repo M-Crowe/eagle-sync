@@ -2,6 +2,7 @@
 name = "core-protocol"
 version = "1.3.0"
 edition = "2021"
+authors = ["mcrowe"]
 description = "Shared protocol constants, data contracts, and WebSocket events for Eagle Sync v2."
 
 [dependencies]

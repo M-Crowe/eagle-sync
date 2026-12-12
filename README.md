@@ -57,6 +57,7 @@ cd src-tauri && cargo build --release --target aarch64-linux-android --features 
 
 ---
 
-## 开源协议
+## 作者与协议
 
-基于 [MIT License](./LICENSE) 开源。
+- 作者：[mcrowe](https://github.com/M-Crowe)
+- 协议：[MIT License](./LICENSE)

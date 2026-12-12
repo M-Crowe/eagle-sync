@@ -2,6 +2,7 @@
 name = "desktop-engine"
 version = "1.3.0"
 edition = "2021"
+authors = ["mcrowe"]
 description = "High-performance local sync, mDNS, and streaming sidecar engine for Eagle Sync v2."
 
 [dependencies]

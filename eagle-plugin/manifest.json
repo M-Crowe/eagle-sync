@@ -4,6 +4,7 @@
   "platform": "all",
   "arch": "all",
   "name": "Eagle Sync",
+  "author": "mcrowe",
   "logo": "/logo.png",
   "keywords": [
     "sync",
