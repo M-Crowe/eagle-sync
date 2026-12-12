@@ -124,6 +124,14 @@ jobs:
         with:
           workspaces: mobile-app/src-tauri
 
+      - name: Install cargo-binstall & tauri-cli
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Tauri CLI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall --no-confirm tauri-cli --version "^2"
+
       - name: Build mobile frontend
         working-directory: mobile-app
         run: |
@@ -131,19 +139,18 @@ jobs:
           npm run build
           npm run check
 
-      - name: Build Android arm64 Rust library
-        run: cargo build --manifest-path mobile-app/src-tauri/Cargo.toml --release --target aarch64-linux-android --features custom-protocol
-
-      - name: Package & sign debug-signed arm64 APK
+      - name: Build & sign debug-signed arm64 APK via Tauri CLI
         run: |
-          mkdir -p mobile-app/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
-          cp mobile-app/src-tauri/target/aarch64-linux-android/release/libeagle_sync_mobile_lib.so \
-            mobile-app/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libeagle_sync_mobile_lib.so
-          cd mobile-app/src-tauri/gen/android
-          chmod +x gradlew
-          ./gradlew assembleArm64Release -x rustBuildArm64Release --no-daemon
+          chmod +x mobile-app/src-tauri/gen/android/gradlew
+          (cd mobile-app && cargo tauri android build --apk --target aarch64 --features custom-protocol --ci)
 
-          UNSIGNED="app/build/outputs/apk/arm64/release/app-arm64-release-unsigned.apk"
+          cd mobile-app/src-tauri/gen/android
+          UNSIGNED="$(find app/build/outputs/apk -type f -name '*arm64*unsigned.apk' | head -n 1)"
+          if [ -z "$UNSIGNED" ]; then
+            echo "::error::Could not find unsigned arm64 APK"
+            find app/build/outputs/apk -type f
+            exit 1
+          fi
           ALIGNED="app/build/outputs/apk/arm64/release/app-arm64-release-aligned.apk"
           OUT_APK="app/build/outputs/apk/arm64/release/Eagle-Sync-ci-arm64.apk"
 

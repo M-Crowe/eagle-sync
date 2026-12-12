@@ -220,6 +220,14 @@ jobs:
         with:
           workspaces: mobile-app/src-tauri
 
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Tauri CLI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall --no-confirm tauri-cli --version "^2"
+
       - name: Build mobile frontend
         working-directory: mobile-app
         run: |
@@ -227,26 +235,25 @@ jobs:
           npm run build
           npm run check
 
-      - name: Build Android arm64 Rust library
-        run: cargo build --manifest-path mobile-app/src-tauri/Cargo.toml --release --target aarch64-linux-android --features custom-protocol
-
-      - name: Assemble, align & sign arm64 APK
+      - name: Assemble, align & sign arm64 APK via Tauri CLI
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p mobile-app/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
-          cp mobile-app/src-tauri/target/aarch64-linux-android/release/libeagle_sync_mobile_lib.so \
-            mobile-app/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libeagle_sync_mobile_lib.so
-          cd mobile-app/src-tauri/gen/android
-          chmod +x gradlew
-          ./gradlew assembleArm64Release -x rustBuildArm64Release --no-daemon
+          chmod +x mobile-app/src-tauri/gen/android/gradlew
+          (cd mobile-app && cargo tauri android build --apk --target aarch64 --features custom-protocol --ci)
 
+          cd mobile-app/src-tauri/gen/android
           mkdir -p "${{ github.workspace }}/release-assets"
           TAG="${{ needs.verify.outputs.tag }}"
-          UNSIGNED="app/build/outputs/apk/arm64/release/app-arm64-release-unsigned.apk"
+          UNSIGNED="$(find app/build/outputs/apk -type f -name '*arm64*unsigned.apk' | head -n 1)"
+          if [ -z "$UNSIGNED" ]; then
+            echo "::error::Could not find unsigned arm64 APK"
+            find app/build/outputs/apk -type f
+            exit 1
+          fi
           ALIGNED="app/build/outputs/apk/arm64/release/app-arm64-release-aligned.apk"
           SIGNED="${{ github.workspace }}/release-assets/Eagle-Sync-${TAG}-arm64.apk"
 
