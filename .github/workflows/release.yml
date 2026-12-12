@@ -1,0 +1,306 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label (e.g. v1.3.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Workspace & E2E
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $rawTag = "${{ github.event.inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($rawTag)) {
+            $rawTag = "${{ github.ref_name }}"
+          }
+          if (-not $rawTag.StartsWith("v")) {
+            $ver = (Get-Content "eagle-plugin/manifest.json" | ConvertFrom-Json).version
+            $rawTag = "v$ver"
+          }
+          $verClean = $rawTag.TrimStart("v")
+          "tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$verClean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            eagle-plugin/package-lock.json
+            mobile-app/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            mobile-app/src-tauri
+            scripts/mobile-e2e-runner
+
+      - name: Run tests & E2E verification
+        shell: pwsh
+        run: |
+          npm --prefix mobile-app ci
+          npm --prefix mobile-app run build
+          npm --prefix mobile-app run check
+          cargo test --manifest-path Cargo.toml
+          cargo test --manifest-path mobile-app/src-tauri/Cargo.toml --features custom-protocol
+          cargo build --manifest-path Cargo.toml --release -p desktop-engine
+          New-Item -ItemType Directory -Force "eagle-plugin/bin/win32-x64" | Out-Null
+          Copy-Item -Force "target/release/desktop-engine.exe" "eagle-plugin/bin/win32-x64/desktop-engine.exe"
+          npm --prefix eagle-plugin ci
+          node scripts/verify-phase1.js
+          node scripts/verify-phase2.js
+
+  build-desktop-engine:
+    name: Build desktop-engine (${{ matrix.platform_dir }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform_dir: win32-x64
+            bin_name: desktop-engine.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform_dir: darwin-arm64
+            bin_name: desktop-engine
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform_dir: darwin-x64
+            bin_name: desktop-engine
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform_dir: linux-x64
+            bin_name: desktop-engine
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform_dir }}-${{ matrix.target }}
+
+      - name: Build Release desktop-engine
+        run: cargo build --manifest-path Cargo.toml --release --target ${{ matrix.target }} -p desktop-engine
+
+      - name: Stage sidecar binary
+        shell: bash
+        run: |
+          mkdir -p "staged-bin/${{ matrix.platform_dir }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "staged-bin/${{ matrix.platform_dir }}/${{ matrix.bin_name }}"
+
+      - name: Upload sidecar binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-engine-${{ matrix.platform_dir }}
+          path: staged-bin/
+
+  package-plugin:
+    name: Package Eagle Plugin Zip
+    needs: [verify, build-desktop-engine]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: eagle-plugin/package-lock.json
+
+      - name: Install eagle-plugin production dependencies
+        run: npm --prefix eagle-plugin ci --omit=dev
+
+      - name: Download all sidecar binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-engine-*
+          path: eagle-plugin/bin
+          merge-multiple: true
+
+      - name: Create universal eagle-sync-plugin zip
+        run: |
+          chmod +x eagle-plugin/bin/darwin-arm64/desktop-engine \
+                   eagle-plugin/bin/darwin-x64/desktop-engine \
+                   eagle-plugin/bin/linux-x64/desktop-engine
+          mkdir -p release-assets
+          TAG="${{ needs.verify.outputs.tag }}"
+          (cd eagle-plugin && zip -qr "../release-assets/eagle-sync-plugin-${TAG}.zip" . -x "*.DS_Store" -x "__MACOSX/*")
+
+      - name: Upload plugin bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-plugin
+          path: release-assets/
+
+  build-android:
+    name: Build Android APK (arm64-v8a)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile-app/package-lock.json
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 28.2 & SDK 36
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;28.2.13676358" "build-tools;36.0.0" "platforms;android-36"
+          NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android24-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust Android dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mobile-app/src-tauri
+
+      - name: Build mobile frontend
+        working-directory: mobile-app
+        run: |
+          npm ci
+          npm run build
+          npm run check
+
+      - name: Build Android arm64 Rust library
+        run: cargo build --manifest-path mobile-app/src-tauri/Cargo.toml --release --target aarch64-linux-android --features custom-protocol
+
+      - name: Assemble, align & sign arm64 APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p mobile-app/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          cp mobile-app/src-tauri/target/aarch64-linux-android/release/libeagle_sync_mobile_lib.so \
+            mobile-app/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libeagle_sync_mobile_lib.so
+          cd mobile-app/src-tauri/gen/android
+          chmod +x gradlew
+          ./gradlew assembleArm64Release -x rustBuildArm64Release --no-daemon
+
+          mkdir -p "${{ github.workspace }}/release-assets"
+          TAG="${{ needs.verify.outputs.tag }}"
+          UNSIGNED="app/build/outputs/apk/arm64/release/app-arm64-release-unsigned.apk"
+          ALIGNED="app/build/outputs/apk/arm64/release/app-arm64-release-aligned.apk"
+          SIGNED="${{ github.workspace }}/release-assets/Eagle-Sync-${TAG}-arm64.apk"
+
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
+            KS_FILE="/tmp/release.keystore"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set; signing with ephemeral debug keystore."
+            keytool -genkeypair -v -keystore /tmp/debug.keystore -storepass android -alias androiddebugkey \
+              -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=EagleSync,O=EagleSync,C=CN"
+            KS_FILE="/tmp/debug.keystore"
+            KS_PASS="android"
+            KEY_ALIAS="androiddebugkey"
+            KEY_PASS="android"
+          fi
+
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$KS_FILE" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" \
+            --out "$SIGNED" "$ALIGNED"
+          rm -f /tmp/release.keystore /tmp/debug.keystore "$SIGNED.idsig"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$SIGNED"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-apk
+          path: release-assets/
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, package-plugin, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-asset-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Eagle Sync ${{ github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
