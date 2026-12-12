@@ -157,14 +157,19 @@ jobs:
           path: eagle-plugin/bin
           merge-multiple: true
 
-      - name: Create universal eagle-sync-plugin zip
+      - name: Package universal .eagleplugin archive
         run: |
           chmod +x eagle-plugin/bin/darwin-arm64/desktop-engine \
                    eagle-plugin/bin/darwin-x64/desktop-engine \
                    eagle-plugin/bin/linux-x64/desktop-engine
           mkdir -p release-assets
           TAG="${{ needs.verify.outputs.tag }}"
-          (cd eagle-plugin && zip -qr "../release-assets/eagle-sync-plugin-${TAG}.zip" . -x "*.DS_Store" -x "__MACOSX/*")
+          (cd eagle-plugin && zip -qr "../release-assets/eagle-sync-${TAG}.eagleplugin" . -x "*.DS_Store" -x "__MACOSX/*" -x "package-lock.json")
+
+      - name: Verify .eagleplugin root manifest
+        run: |
+          TAG="${{ needs.verify.outputs.tag }}"
+          unzip -l "release-assets/eagle-sync-${TAG}.eagleplugin" | grep -E "^\s*[0-9]+\s+.*\smanifest\.json$"
 
       - name: Upload plugin bundle artifact
         uses: actions/upload-artifact@v4

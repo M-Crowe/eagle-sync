@@ -20,7 +20,7 @@
 
 ## 快速上手
 
-1. **安装 Eagle 插件**：在 [Releases](../../releases) 下载 `eagle-sync-plugin-v*.zip` 并解压，在 Eagle 4.0 中点击 **插件 → 开发者选项 → 导入本地插件** 选择解压目录。
+1. **安装 Eagle 插件**：在 [Releases](../../releases) 下载 `eagle-sync-v*.eagleplugin`，双击或直接拖入 Eagle 4.0 窗口即可完成安装。
 2. **安装手机 App**：在 [Releases](../../releases) 下载 `Eagle-Sync-v*-arm64.apk` 并安装（Android 7.0+，`arm64-v8a`）。
 3. **局域网配对**：电脑与手机连入同一 Wi-Fi，在手机端点击 **扫码配对** 扫描桌面插件二维码（或输入 6 位配对码）即可互传。
 
@@ -32,12 +32,14 @@
 <summary><b>开发者：本地从源码构建与自动发布说明</b></summary>
 
 ### 仓库结构
+
 - `core-protocol/`：双端共享协议与数据结构
 - `desktop-engine/`：桌面端 Rust Sidecar（高速二进制流传输、mDNS 广播、只读图库索引）
 - `eagle-plugin/`：Eagle 4.0 极薄桥接插件与桌面控制卡
 - `mobile-app/`：Tauri 2.0 Android 客户端（Rust 并发内核 + Kotlin 系统分享桥）
 
 ### 本地构建
+
 ```powershell
 # 1. 桌面端引擎
 cargo build --release -p desktop-engine
@@ -49,6 +51,7 @@ cd src-tauri && cargo build --release --target aarch64-linux-android --features 
 ```
 
 ### GitHub 自动构建
+
 - Push / PR 到 `main` 时自动触发 [CI](.github/workflows/ci.yml)（Rust 单测、端到端验证与 Android CI 构建）。
 - 推送 `v*` 标签（如 `git tag v1.3.0 && git push origin v1.3.0`）时自动触发 [Release](.github/workflows/release.yml)，构建全平台桌面插件包与签名 APK。
 - 如需正式密钥签名，在仓库 Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；未配置时自动使用临时签名。
@@ -57,7 +60,6 @@ cd src-tauri && cargo build --release --target aarch64-linux-android --features 
 
 ---
 
-## 作者与协议
+## 协议
 
-- 作者：[mcrowe](https://github.com/M-Crowe)
 - 协议：[MIT License](./LICENSE)

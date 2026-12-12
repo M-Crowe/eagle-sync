@@ -20,6 +20,7 @@ mobile-app/src-tauri/gen/android/.cxx/
 *.apk
 *.apk.idsig
 *.aab
+*.eagleplugin
 *.exe
 *.dll
 *.so
