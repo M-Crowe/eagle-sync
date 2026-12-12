@@ -23,6 +23,8 @@ const els = {
   deviceCapsuleBtn: $('deviceCapsuleBtn'),
   capsuleDot: $('capsuleDot'),
   capsuleText: $('capsuleText'),
+  libHeaderMeta: $('libHeaderMeta'),
+  bottomDock: $('bottomDock'),
   tabSendBtn: $('tabSendBtn'),
   tabLibraryBtn: $('tabLibraryBtn'),
   viewSend: $('viewSend'),
@@ -79,6 +81,7 @@ const els = {
   libResetFiltersBtn: $('libResetFiltersBtn'),
   libTotalCount: $('libTotalCount'),
   libScroll: $('libScroll'),
+  libTopbar: $('libTopbar'),
   libEmpty: $('libEmpty'),
   libEmptyText: $('libEmptyText'),
   libRetryBtn: $('libRetryBtn'),
@@ -199,6 +202,16 @@ let lastMetaSyncAt = 0;
 let metaSyncInFlight = null;
 let metaSyncDeviceId = '';
 const attemptedMissingFolderIds = new Set();
+let lastLibScrollTop = 0;
+let libScrollLockUntil = 0;
+
+function setLibTopbarCollapsed(collapsed) {
+  if (!els.libTopbar) return;
+  const next = Boolean(collapsed);
+  if (els.libTopbar.classList.contains('is-collapsed') === next) return;
+  els.libTopbar.classList.toggle('is-collapsed', next);
+  libScrollLockUntil = Date.now() + 260;
+}
 
 function createFolderSvgEl(iconColor = '') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -426,7 +439,10 @@ function switchTab(tab) {
   els.tabLibraryBtn.setAttribute('aria-selected', String(!isSend));
   els.viewSend.hidden = !isSend;
   els.viewLibrary.hidden = isSend;
+  if (els.libHeaderMeta) els.libHeaderMeta.hidden = isSend;
+  if (!isSend) setLibTopbarCollapsed(false);
   closeStarPopover();
+  renderSelectionBar();
 
   if (!isSend && state.connected && state.libItems.length === 0 && !state.libLoading) {
     loadLibraryItems(true);
@@ -1080,6 +1096,7 @@ function resetAllLibFilters() {
   state.libExt = '';
   state.libColor = '';
   state.libSort = 'mtime_desc';
+  setLibTopbarCollapsed(false);
   loadLibraryItems(true);
 }
 
@@ -1127,7 +1144,9 @@ function renderLibraryFilters() {
 
 function renderSelectionBar() {
   const count = state.selectedIds.size;
-  els.selectionBar.hidden = count === 0;
+  const showSelectionDock = count > 0 && state.activeTab === 'library';
+  els.selectionBar.hidden = !showSelectionDock;
+  if (els.bottomDock) els.bottomDock.hidden = showSelectionDock;
   els.selectedCountNum.textContent = String(count);
   const dis = state.downloading || count === 0;
   els.shareSelectedBtn.disabled = dis;
@@ -2883,6 +2902,27 @@ function bindDomEvents() {
   els.sendPrimaryBtn.addEventListener('click', handleSend);
 
   // Library View
+  els.libSearchInput.addEventListener('focus', () => setLibTopbarCollapsed(false));
+  els.libScroll.addEventListener(
+    'scroll',
+    () => {
+      const st = Math.max(0, els.libScroll.scrollTop || 0);
+      if (Date.now() < libScrollLockUntil) {
+        lastLibScrollTop = st;
+        return;
+      }
+      const delta = st - lastLibScrollTop;
+      lastLibScrollTop = st;
+      if (st < 24) {
+        setLibTopbarCollapsed(false);
+      } else if (st > 48 && delta > 8) {
+        setLibTopbarCollapsed(true);
+      } else if (delta < -12) {
+        setLibTopbarCollapsed(false);
+      }
+    },
+    { passive: true }
+  );
   els.libSearchInput.addEventListener('input', (e) => {
     state.libQuery = e.target.value;
     els.libSearchClearBtn.hidden = !state.libQuery;

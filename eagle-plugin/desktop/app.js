@@ -1,4 +1,5 @@
-const path = require('path');
+const nodeRequire = typeof require === 'function' ? require : null;
+const path = nodeRequire ? nodeRequire('path') : null;
 
 const MAX_RECENT_ITEMS = 5;
 const PREFERRED_IP_STORAGE_KEY = 'eagle_sync_v2_preferred_ip';
@@ -54,12 +55,12 @@ function resolveFallbackPluginRoot() {
       if (/^\/[A-Za-z]:/.test(pathname)) {
         pathname = pathname.slice(1);
       }
-      return path.dirname(pathname);
+      return path ? path.dirname(pathname) : pathname.replace(/\/[^/]*$/, '');
     }
   } catch {
     // ignore
   }
-  return typeof __dirname === 'string' ? __dirname : process.cwd();
+  return typeof __dirname === 'string' ? __dirname : '';
 }
 
 function getSavedPreferredIp() {
@@ -77,6 +78,26 @@ function savePreferredIp(ip) {
     }
   } catch {
     // ignore
+  }
+}
+
+function resolveEagleThemeMode(rawTheme) {
+  if (!rawTheme || typeof rawTheme !== 'string') return null;
+  const upper = rawTheme.trim().toUpperCase();
+  if (upper === 'LIGHT' || upper === 'LIGHTGRAY') return 'light';
+  if (upper === 'DARK' || upper === 'GRAY' || upper === 'BLUE' || upper === 'PURPLE') {
+    return 'dark';
+  }
+  return null;
+}
+
+function syncEagleTheme(explicitTheme) {
+  const raw = explicitTheme ?? (typeof eagle !== 'undefined' ? eagle.app?.theme : null);
+  const mode = resolveEagleThemeMode(raw);
+  if (mode) {
+    document.documentElement.setAttribute('data-theme', mode);
+  } else {
+    document.documentElement.removeAttribute('data-theme');
   }
 }
 
@@ -184,7 +205,8 @@ async function updateLibraryInfo() {
     }
     if (typeof eagle !== 'undefined' && eagle.library) {
       const libPath = eagle.library.path || '';
-      const fallbackName = libPath ? path.basename(libPath).replace(/\.library$/i, '') : '';
+      const baseName = libPath ? (path ? path.basename(libPath) : libPath.split(/[\\/]/).pop() || '') : '';
+      const fallbackName = baseName ? baseName.replace(/\.library$/i, '') : '';
       els.libraryNameValue.textContent = eagle.library.name || fallbackName || 'Eagle 资源库';
     } else {
       els.libraryNameValue.textContent = '预览模式';
@@ -431,14 +453,25 @@ function bindUiEvents() {
 }
 
 async function bootPlugin(pluginRoot) {
+  syncEagleTheme();
   bindUiEvents();
   await updateLibraryInfo();
 
+  if (!nodeRequire || !path) {
+    if (els.qrPlaceholder) {
+      els.qrPlaceholder.textContent = '静态预览模式（需在 Eagle 中运行）';
+    }
+    if (els.serviceStateText) {
+      els.serviceStateText.textContent = '预览模式';
+    }
+    return;
+  }
+
   try {
-    const { BridgeServer } = require(path.join(pluginRoot, 'desktop', 'bridgeServer.js'));
-    const { SidecarManager } = require(path.join(pluginRoot, 'desktop', 'sidecarManager.js'));
-    networkModule = require(path.join(pluginRoot, 'desktop', 'network.js'));
-    QRCode = require(path.join(pluginRoot, 'node_modules', 'qrcode'));
+    const { BridgeServer } = nodeRequire(path.join(pluginRoot, 'desktop', 'bridgeServer.js'));
+    const { SidecarManager } = nodeRequire(path.join(pluginRoot, 'desktop', 'sidecarManager.js'));
+    networkModule = nodeRequire(path.join(pluginRoot, 'desktop', 'network.js'));
+    QRCode = nodeRequire(path.join(pluginRoot, 'node_modules', 'qrcode'));
 
     bridgeServer = new BridgeServer({
       eagleApi: typeof eagle !== 'undefined' ? eagle : null,
@@ -490,11 +523,18 @@ if (typeof eagle !== 'undefined') {
   });
 
   eagle.onPluginShow(() => {
+    syncEagleTheme();
     updateLibraryInfo();
     populateInterfaces();
     refreshPairingView();
     pollEngineStatus();
   });
+
+  if (typeof eagle.onThemeChanged === 'function') {
+    eagle.onThemeChanged((theme) => {
+      syncEagleTheme(theme);
+    });
+  }
 
   if (typeof eagle.onLibraryChanged === 'function') {
     eagle.onLibraryChanged(async () => {

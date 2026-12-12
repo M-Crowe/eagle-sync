@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Eagle Sync</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -12,10 +12,10 @@
     <div class="onboarding-inner">
       <div class="onboarding-brand">
         <div class="onboarding-logo" aria-hidden="true">
-          <svg viewBox="0 0 32 32" fill="none">
-            <rect width="32" height="32" rx="9" fill="#1E1E22" stroke="rgba(255,255,255,0.12)"/>
-            <path d="M9 17.5l5.2-6.5h7.8l-5.2 6.5H9z" fill="#3B82F6"/>
-            <path d="M10 21l4.5-5.5h8.5L18.5 21H10z" fill="#F4F4F5" fill-opacity="0.9"/>
+          <svg viewBox="0 0 40 40" fill="none">
+            <rect width="40" height="40" rx="11" fill="#1F41AD"/>
+            <path d="M11 21.5l6.8-8.5h10.2l-6.8 8.5H11z" fill="#FFFFFF"/>
+            <path d="M12 26.5l5.8-7h10.7l-5.8 7H12z" fill="#FFFFFF" fill-opacity="0.72"/>
           </svg>
         </div>
         <h1 class="onboarding-title">连接你的电脑端 Eagle</h1>
@@ -68,7 +68,7 @@
   </div>
 
   <div id="app" class="app-shell">
-    <!-- Top Minimal Navigation -->
+    <!-- Top Minimal Floating Header -->
     <header class="top-nav">
       <button id="deviceCapsuleBtn" class="device-capsule" type="button" aria-label="切换或配对电脑设备">
         <span id="capsuleDot" class="status-dot"></span>
@@ -78,10 +78,10 @@
         </svg>
       </button>
 
-      <nav class="segmented-bar" role="tablist" aria-label="功能切换">
-        <button id="tabSendBtn" class="seg-btn is-active" type="button" role="tab" aria-selected="true" data-tab="send">传给电脑</button>
-        <button id="tabLibraryBtn" class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="library">电脑图库</button>
-      </nav>
+      <div id="libHeaderMeta" class="top-nav-lib-meta" hidden>
+        <span id="libTotalCount" class="lib-total-badge"></span>
+        <button id="multiSelectBtn" class="multiselect-toggle-btn" type="button">多选</button>
+      </div>
     </header>
 
     <!-- View 1: 传给电脑 -->
@@ -90,7 +90,7 @@
         <div id="queueStatusBar" class="queue-status-bar" hidden>
           <div class="queue-summary-wrap">
             <span id="queueSummaryText" class="queue-summary">已选 0 项</span>
-            <span id="queueHintText" class="queue-hint">点击设属性 · 长按多选</span>
+            <span id="queueHintText" class="queue-hint" hidden></span>
           </div>
           <div class="queue-actions">
             <button id="skipDuplicatesBtn" class="mini-warn-btn" type="button" hidden>跳过重复 (0)</button>
@@ -112,13 +112,12 @@
           <span class="drop-sub">支持多选 · 零压缩原图直传至 Eagle</span>
         </button>
 
-        <div id="queueGrid" class="media-grid" hidden></div>
+        <div id="queueGrid" class="media-grid send-grid" hidden></div>
         <input id="fallbackFileInput" type="file" multiple accept="image/*,video/*" hidden />
       </div>
 
-      <!-- Bottom Thumb Toolbar -->
+      <!-- Bottom Thumb Toolbar (above floating dock) -->
       <section class="thumb-toolbar" aria-label="上传属性与发送">
-        <!-- Expandable inline inputs -->
         <div id="inlineInputsWrap" class="inline-inputs-wrap" hidden>
           <div id="annotationField" class="inline-input-row" hidden>
             <span class="inline-label">注释</span>
@@ -132,7 +131,7 @@
           </div>
         </div>
 
-        <!-- Row 1: Sticky Quick Pills -->
+        <!-- Row 1: 3-Column Balanced Sticky Metadata Row -->
         <div class="sticky-pills-row">
           <button id="sendFolderPill" class="quick-pill" type="button">
             <svg class="folder-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -158,12 +157,9 @@
               <button id="starClearBtn" class="star-clear-btn" type="button">清除</button>
             </div>
           </div>
-          <button id="quickDeleteTogglePill" class="quick-pill" type="button" aria-pressed="false">
-            <span id="quickDeleteToggleLabel" class="pill-label">删原图: 关</span>
-          </button>
         </div>
 
-        <!-- Row 2: Note / Link toggles + Primary Send -->
+        <!-- Row 2: Crisp Action Row (Note / Link / Delete Toggle + Primary Send CTA) -->
         <div class="action-row">
           <div class="meta-toggles">
             <button id="toggleAnnotationBtn" class="tool-toggle-btn" type="button" aria-expanded="false">
@@ -179,6 +175,9 @@
               </svg>
               <span>链接</span>
             </button>
+            <button id="quickDeleteTogglePill" class="tool-toggle-btn quick-delete-btn" type="button" aria-pressed="false">
+              <span id="quickDeleteToggleLabel" class="pill-label">删原图: 关</span>
+            </button>
           </div>
           <button id="sendPrimaryBtn" class="primary-send-btn" type="button" disabled>
             <span id="sendPrimaryText">发送 (0)</span>
@@ -189,7 +188,7 @@
 
     <!-- View 2: 电脑图库 -->
     <main id="viewLibrary" class="view-pane" role="tabpanel" hidden>
-      <div class="lib-topbar">
+      <div id="libTopbar" class="lib-topbar">
         <div class="lib-search-row">
           <div class="search-box">
             <svg class="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -199,24 +198,25 @@
             <input id="libSearchInput" class="search-input" type="search" placeholder="搜索文件名、标签或备注..." autocomplete="off" />
             <button id="libSearchClearBtn" class="inline-clear" type="button" hidden aria-label="清除搜索">×</button>
           </div>
-          <button id="multiSelectBtn" class="multiselect-toggle-btn" type="button">多选</button>
         </div>
 
-        <div class="lib-filter-row">
+        <div class="lib-scope-row">
           <button id="libFolderFilterPill" class="filter-pill" type="button">
             <svg class="folder-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M2 4.2A1.2 1.2 0 013.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0114 5.6v6.2a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8V4.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
             </svg>
-            <span id="libFolderFilterLabel">文件夹</span>
+            <span id="libFolderFilterLabel" class="pill-label">文件夹</span>
           </button>
-          <button id="libTagFilterPill" class="filter-pill" type="button"># <span id="libTagFilterLabel">标签</span></button>
-          <button id="libStarFilterPill" class="filter-pill" type="button">★ <span id="libStarFilterLabel">星级</span></button>
-          <button id="libExtFilterPill" class="filter-pill" type="button"><span id="libExtFilterLabel">格式</span></button>
-          <button id="libColorFilterPill" class="filter-pill" type="button"><span id="libColorDot" class="color-dot" hidden></span><span id="libColorFilterLabel">颜色</span></button>
-          <button id="libSortFilterPill" class="filter-pill" type="button"><span id="libSortFilterLabel">最新</span></button>
+          <button id="libTagFilterPill" class="filter-pill" type="button"># <span id="libTagFilterLabel" class="pill-label">标签</span></button>
           <button id="libUnfiledFilterPill" class="filter-pill" type="button">未分类</button>
           <button id="libResetFiltersBtn" class="filter-pill is-reset" type="button" hidden>重置</button>
-          <span id="libTotalCount" class="lib-total-badge"></span>
+        </div>
+
+        <div class="lib-matrix-row">
+          <button id="libStarFilterPill" class="filter-pill" type="button">★ <span id="libStarFilterLabel" class="pill-label">星级</span></button>
+          <button id="libExtFilterPill" class="filter-pill" type="button"><span id="libExtFilterLabel" class="pill-label">格式</span></button>
+          <button id="libColorFilterPill" class="filter-pill" type="button"><span id="libColorDot" class="color-dot" hidden></span><span id="libColorFilterLabel" class="pill-label">颜色</span></button>
+          <button id="libSortFilterPill" class="filter-pill" type="button"><span id="libSortFilterLabel" class="pill-label">最新</span></button>
         </div>
       </div>
 
@@ -232,7 +232,7 @@
         <div id="libSentinel" class="scroll-sentinel" aria-hidden="true"></div>
       </div>
 
-      <!-- Bottom Multi-Select Action Bar -->
+      <!-- Morphing Floating Selection Action Bar (replaces bottom-dock in-place) -->
       <div id="selectionBar" class="selection-bar" hidden>
         <div id="downloadProgressWrap" class="download-progress-wrap" hidden>
           <div class="download-progress-track">
@@ -250,6 +250,12 @@
         </div>
       </div>
     </main>
+
+    <!-- Bottom Floating Navigation Dock -->
+    <nav id="bottomDock" class="bottom-dock" role="tablist" aria-label="功能切换">
+      <button id="tabSendBtn" class="seg-btn is-active" type="button" role="tab" aria-selected="true" data-tab="send">传给电脑</button>
+      <button id="tabLibraryBtn" class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="library">电脑图库</button>
+    </nav>
   </div>
 
   <!-- Backdrop -->
@@ -264,7 +270,6 @@
     </div>
 
     <div class="sheet-body">
-      <!-- QR Scanner Toggle & Box -->
       <div class="drawer-section">
         <div class="section-head">
           <span class="section-label">扫码快速配对</span>
@@ -283,7 +288,6 @@
         </div>
       </div>
 
-      <!-- Manual IP / Port / Token -->
       <div class="drawer-section">
         <div class="section-head">
           <span class="section-label">手动输入配对码</span>
@@ -299,7 +303,6 @@
         <p id="manualPairError" class="error-text" hidden></p>
       </div>
 
-      <!-- mDNS Discovered Devices -->
       <div class="drawer-section">
         <div class="section-head">
           <span class="section-label">局域网发现 (mDNS)</span>
@@ -308,7 +311,6 @@
         <div id="discoveredList" class="device-list"></div>
       </div>
 
-      <!-- Paired History -->
       <div class="drawer-section">
         <div class="section-head">
           <span class="section-label">已配对历史</span>
@@ -316,7 +318,6 @@
         <div id="pairedList" class="device-list"></div>
       </div>
 
-      <!-- Transfer Preferences -->
       <div class="drawer-section">
         <div class="section-head">
           <span class="section-label">传输偏好</span>
@@ -365,7 +366,7 @@
     <div id="tagChipList" class="sheet-body tag-chip-grid"></div>
   </section>
 
-  <!-- Full-Screen Preview Modal -->
+  <!-- Full-Screen Preview Modal (Darkroom Canvas) -->
   <div id="previewModal" class="preview-modal" hidden role="dialog" aria-label="素材预览">
     <div class="preview-header">
       <button id="closePreviewBtn" class="icon-circle-btn" type="button" aria-label="关闭预览">×</button>
