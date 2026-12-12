@@ -142,16 +142,17 @@ jobs:
       - name: Build & sign debug-signed arm64 APK via Tauri CLI
         run: |
           chmod +x mobile-app/src-tauri/gen/android/gradlew
-          (cd mobile-app && cargo tauri android build --apk --target aarch64 --features custom-protocol --ci)
+          (cd mobile-app && cargo tauri android build --apk --target aarch64 --split-per-abi --features custom-protocol --ci)
 
           cd mobile-app/src-tauri/gen/android
-          UNSIGNED="$(find app/build/outputs/apk -type f -name '*arm64*unsigned.apk' | head -n 1)"
+          UNSIGNED="$(find app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n 1)"
           if [ -z "$UNSIGNED" ]; then
             echo "::error::Could not find unsigned arm64 APK"
             find app/build/outputs/apk -type f
             exit 1
           fi
-          ALIGNED="app/build/outputs/apk/arm64/release/app-arm64-release-aligned.apk"
+          mkdir -p app/build/outputs/apk/arm64/release
+          ALIGNED="/tmp/app-arm64-release-aligned.apk"
           OUT_APK="app/build/outputs/apk/arm64/release/Eagle-Sync-ci-arm64.apk"
 
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
