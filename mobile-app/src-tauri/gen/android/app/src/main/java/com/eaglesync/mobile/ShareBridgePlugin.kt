@@ -65,6 +65,11 @@ class OpenExternalUrlArgs {
   var url: String = ""
 }
 
+@InvokeArg
+class PickFilesArgs {
+  var mode: String? = null
+}
+
 data class StagedFilePayload(
   val path: String,
   val name: String,
@@ -139,36 +144,63 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun pickFiles(invoke: Invoke) {
-    // Use ACTION_PICK directly against MediaStore images so Android/HyperOS shows real Gallery apps
-    // (Google Photos, Xiaomi Gallery, etc.) cleanly with "Just once / Always" instead of a generic action sheet.
-    val galleryIntent = Intent(Intent.ACTION_PICK).apply {
-      setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
-      putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
-      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
+    val mode = runCatching { invoke.parseArgs(PickFilesArgs::class.java).mode }
+      .getOrNull()
+      ?.trim()
+      ?.lowercase()
 
-    val candidates = mutableListOf(galleryIntent)
+    val candidates = mutableListOf<Intent>()
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      val maxItems = runCatching { MediaStore.getPickImagesMaxLimit() }.getOrDefault(100).coerceAtLeast(2)
+    if (mode == "file") {
+      // Explicit file mode: open system document/file picker directly for any file type (RAW, PSD, PDF, video, etc.)
       candidates.add(
-        Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-          putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxItems)
+        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type = "*/*"
+          putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      )
+      candidates.add(
+        Intent(Intent.ACTION_GET_CONTENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type = "*/*"
+          putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      )
+    } else {
+      // Default gallery mode: use ACTION_PICK directly against MediaStore images so Android/HyperOS shows
+      // real Gallery apps (Google Photos, Xiaomi Gallery, etc.) cleanly with "Just once / Always".
+      candidates.add(
+        Intent(Intent.ACTION_PICK).apply {
+          setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+          putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+          putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      )
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val maxItems = runCatching { MediaStore.getPickImagesMaxLimit() }.getOrDefault(100).coerceAtLeast(2)
+        candidates.add(
+          Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+            putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxItems)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+        )
+      }
+
+      candidates.add(
+        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type = "*/*"
+          putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+          putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
           addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
       )
     }
-
-    candidates.add(
-      Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-        addCategory(Intent.CATEGORY_OPENABLE)
-        type = "*/*"
-        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
-        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      }
-    )
 
     activity.runOnUiThread {
       var lastError: Exception? = null
@@ -178,10 +210,11 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
           return@runOnUiThread
         } catch (e: Exception) {
           lastError = e
-          Log.w(TAG, "Gallery intent ${intent.action} unavailable: ${e.message}")
+          Log.w(TAG, "Picker intent ${intent.action} (mode=${mode ?: "gallery"}) unavailable: ${e.message}")
         }
       }
-      invoke.reject("Failed to open gallery app: ${lastError?.message ?: "no handler"}")
+      val label = if (mode == "file") "file manager" else "gallery app"
+      invoke.reject("Failed to open $label: ${lastError?.message ?: "no handler"}")
     }
   }
 

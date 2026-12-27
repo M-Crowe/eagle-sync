@@ -40,8 +40,11 @@ const els = {
   dupScanCount: $('dupScanCount'),
   dupScanFill: $('dupScanFill'),
   addMoreBtn: $('addMoreBtn'),
+  addFilesBtn: $('addFilesBtn'),
   clearQueueBtn: $('clearQueueBtn'),
+  emptyStateWrap: $('emptyStateWrap'),
   emptyDropZone: $('emptyDropZone'),
+  emptyPickFileBtn: $('emptyPickFileBtn'),
   queueGrid: $('queueGrid'),
   fallbackFileInput: $('fallbackFileInput'),
   inlineInputsWrap: $('inlineInputsWrap'),
@@ -565,7 +568,7 @@ function toggleQueueItemSelection(qid) {
 function renderQueue() {
   const items = state.queue;
   const hasItems = items.length > 0;
-  els.emptyDropZone.hidden = hasItems;
+  els.emptyStateWrap.hidden = hasItems;
   els.queueStatusBar.hidden = !hasItems;
   els.queueGrid.hidden = !hasItems;
 
@@ -1238,9 +1241,10 @@ function enqueueBrowserFiles(fileList) {
   checkQueueDuplicates(added);
 }
 
-async function handlePickMedia() {
+async function handlePickMedia(mode = 'gallery') {
+  const normalizedMode = mode === 'file' ? 'file' : 'gallery';
   try {
-    const picked = await api.pickMediaFiles();
+    const picked = await api.pickMediaFiles(normalizedMode);
     if (Array.isArray(picked)) {
       if (picked.length > 0) {
         enqueueNativeFiles(picked);
@@ -1256,6 +1260,7 @@ async function handlePickMedia() {
       return;
     }
   }
+  els.fallbackFileInput.accept = normalizedMode === 'file' ? '' : 'image/*,video/*';
   els.fallbackFileInput.value = '';
   els.fallbackFileInput.click();
 }
@@ -3143,8 +3148,10 @@ function bindDomEvents() {
   els.tabLibraryBtn.addEventListener('click', () => switchTab('library'));
 
   // Send View
-  els.emptyDropZone.addEventListener('click', handlePickMedia);
-  els.addMoreBtn.addEventListener('click', handlePickMedia);
+  els.emptyDropZone.addEventListener('click', () => handlePickMedia('gallery'));
+  els.emptyPickFileBtn.addEventListener('click', () => handlePickMedia('file'));
+  els.addMoreBtn.addEventListener('click', () => handlePickMedia('gallery'));
+  els.addFilesBtn.addEventListener('click', () => handlePickMedia('file'));
   els.clearQueueBtn.addEventListener('click', clearQueue);
   els.skipDuplicatesBtn.addEventListener('click', skipDuplicateItems);
   els.queueSelectToggleBtn.addEventListener('click', () => {

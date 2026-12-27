@@ -96,7 +96,8 @@
             <button id="skipDuplicatesBtn" class="mini-warn-btn" type="button" hidden>跳过重复 (0)</button>
             <button id="queueSelectAllBtn" class="mini-ghost-btn" type="button" hidden>全选</button>
             <button id="queueSelectToggleBtn" class="mini-ghost-btn" type="button">多选</button>
-            <button id="addMoreBtn" class="mini-ghost-btn" type="button">+ 添加</button>
+            <button id="addMoreBtn" class="mini-ghost-btn" type="button">+ 相册</button>
+            <button id="addFilesBtn" class="mini-ghost-btn" type="button">文件</button>
             <button id="clearQueueBtn" class="mini-ghost-btn" type="button">清空</button>
           </div>
         </div>
@@ -111,16 +112,25 @@
           </div>
         </div>
 
-        <button id="emptyDropZone" class="empty-dropzone" type="button">
-          <span class="drop-icon-wrap">
-            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M12 15V4m0 0L8 8m4-4l4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-              <path d="M4 15.5v2A2.5 2.5 0 006.5 20h11a2.5 2.5 0 002.5-2.5v-2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        <div id="emptyStateWrap" class="empty-state-wrap">
+          <button id="emptyDropZone" class="empty-dropzone" type="button">
+            <span class="drop-icon-wrap">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M12 15V4m0 0L8 8m4-4l4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M4 15.5v2A2.5 2.5 0 006.5 20h11a2.5 2.5 0 002.5-2.5v-2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+            </span>
+            <span class="drop-title">点击从相册选择图片</span>
+            <span class="drop-sub">直连 Google 相册 / 系统相册 · 零压缩原图直传</span>
+          </button>
+
+          <button id="emptyPickFileBtn" class="empty-file-btn" type="button">
+            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <path d="M2.5 5A1.5 1.5 0 014 3.5h3.2L8.7 5H14a1.5 1.5 0 011.5 1.5V13A1.5 1.5 0 0114 14.5H4A1.5 1.5 0 012.5 13V5z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
             </svg>
-          </span>
-          <span class="drop-title">点击选择图片或视频</span>
-          <span class="drop-sub">支持多选 · 零压缩原图直传至 Eagle</span>
-        </button>
+            <span>选择任意文件（视频 / RAW / PSD / PDF 等）</span>
+          </button>
+        </div>
 
         <div id="queueGrid" class="media-grid send-grid" hidden></div>
         <input id="fallbackFileInput" type="file" multiple accept="image/*,video/*" hidden />

@@ -315,8 +315,11 @@ pub async fn cleanup_staged_files(app: AppHandle, paths: Vec<String>) -> Result<
 }
 
 #[tauri::command]
-pub async fn pick_media_files(app: AppHandle) -> Result<Vec<StagedFile>, String> {
-    android_bridge::pick_media_files(&app).await
+pub async fn pick_media_files(
+    app: AppHandle,
+    mode: Option<String>,
+) -> Result<Vec<StagedFile>, String> {
+    android_bridge::pick_media_files(&app, mode).await
 }
 
 #[tauri::command]

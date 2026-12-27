@@ -131,8 +131,8 @@ export const api = {
   downloadAndShareItems: ({ deviceId, items }) =>
     invokeCmd('download_and_share_items', { deviceId, items }),
 
-  pickMediaFiles: () =>
-    isTauriRuntime() ? invokeCmd('pick_media_files') : Promise.resolve(null),
+  pickMediaFiles: (mode = 'gallery') =>
+    isTauriRuntime() ? invokeCmd('pick_media_files', { mode }) : Promise.resolve(null),
 
   consumePendingInbound: () =>
     isTauriRuntime() ? invokeCmd('consume_pending_inbound') : Promise.resolve(null),

@@ -234,14 +234,20 @@ pub async fn share_files<R: Runtime>(
     }
 }
 
-/// Open Android native multi-media picker and copy chosen URIs to `cacheDir/shared_in/`.
-pub async fn pick_media_files<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<StagedFile>, String> {
+/// Open Android native picker (`"gallery"` or `"file"`) and copy chosen URIs to `cacheDir/shared_in/`.
+pub async fn pick_media_files<R: Runtime>(
+    app: &AppHandle<R>,
+    mode: Option<String>,
+) -> Result<Vec<StagedFile>, String> {
     #[cfg(target_os = "android")]
     {
         let bridge = app.state::<ShareBridgeHandle<R>>();
+        let payload = serde_json::json!({
+            "mode": mode.unwrap_or_else(|| "gallery".to_string())
+        });
         let resp: PickFilesResponse = bridge
             .0
-            .run_mobile_plugin_async("pickFiles", serde_json::json!({}))
+            .run_mobile_plugin_async("pickFiles", payload)
             .await
             .map_err(|e| format!("Android pickFiles failed: {}", e))?;
         return Ok(resp.files);
@@ -249,7 +255,7 @@ pub async fn pick_media_files<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<Stag
 
     #[cfg(not(target_os = "android"))]
     {
-        let _ = app;
+        let _ = (app, mode);
         Ok(Vec::new())
     }
 }
