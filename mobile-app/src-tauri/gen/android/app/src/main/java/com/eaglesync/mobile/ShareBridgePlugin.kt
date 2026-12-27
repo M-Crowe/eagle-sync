@@ -139,59 +139,49 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun pickFiles(invoke: Invoke) {
-    // Primary intent matches Google Photos, OEM gallery apps, file managers, and cloud drives with multi-select.
-    val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-      addCategory(Intent.CATEGORY_OPENABLE)
-      type = "*/*"
+    // Use ACTION_PICK directly against MediaStore images so Android/HyperOS shows real Gallery apps
+    // (Google Photos, Xiaomi Gallery, etc.) cleanly with "Just once / Always" instead of a generic action sheet.
+    val galleryIntent = Intent(Intent.ACTION_PICK).apply {
+      setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
       putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
       putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
       addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
-    // Include Gallery (ACTION_PICK) and Android 13+ Photo Picker as explicit chooser options.
-    val extraIntents = mutableListOf<Intent>()
+    val candidates = mutableListOf(galleryIntent)
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val maxItems = runCatching { MediaStore.getPickImagesMaxLimit() }.getOrDefault(100).coerceAtLeast(2)
-      extraIntents.add(
+      candidates.add(
         Intent(MediaStore.ACTION_PICK_IMAGES).apply {
           putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxItems)
           addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
       )
     }
-    extraIntents.add(
-      Intent(Intent.ACTION_PICK).apply {
-        setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+
+    candidates.add(
+      Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "*/*"
         putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
     )
 
-    val chooser = Intent.createChooser(getContentIntent, "选择相册或文件来源").apply {
-      putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toTypedArray())
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-
-    val fallbackDoc = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-      addCategory(Intent.CATEGORY_OPENABLE)
-      type = "*/*"
-      putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
-      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-
     activity.runOnUiThread {
-      try {
-        startActivityForResult(invoke, chooser, "onPickFilesResult")
-      } catch (e: Exception) {
-        Log.w(TAG, "Chooser unavailable, falling back to OPEN_DOCUMENT: ${e.message}")
+      var lastError: Exception? = null
+      for (intent in candidates) {
         try {
-          startActivityForResult(invoke, fallbackDoc, "onPickFilesResult")
-        } catch (fallbackErr: Exception) {
-          invoke.reject("Failed to open media chooser: ${fallbackErr.message}")
+          startActivityForResult(invoke, intent, "onPickFilesResult")
+          return@runOnUiThread
+        } catch (e: Exception) {
+          lastError = e
+          Log.w(TAG, "Gallery intent ${intent.action} unavailable: ${e.message}")
         }
       }
+      invoke.reject("Failed to open gallery app: ${lastError?.message ?: "no handler"}")
     }
   }
 
