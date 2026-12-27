@@ -1018,8 +1018,11 @@ async function checkQueueDuplicates(newItems) {
       renderQueue();
       showToast(`发现 ${changed} 项可能与 Eagle 重复，点击角标可对比`);
     }
-  } catch {
-    // non-fatal duplicate probe
+  } catch (err) {
+    console.warn('[checkQueueDuplicates] failed:', err);
+    if (state.connected) {
+      showToast(`查重失败: ${err?.message || '请检查连接'}`);
+    }
   }
 }
 

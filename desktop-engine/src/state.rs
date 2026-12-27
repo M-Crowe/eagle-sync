@@ -280,6 +280,7 @@ impl AppState {
             }
             let total = jobs.len();
             let mut computed_count = 0usize;
+            let mut since_save = 0usize;
             for chunk in jobs.chunks(64) {
                 let chunk_vec: Vec<(String, u64, i64, PathBuf)> = chunk.to_vec();
                 let results = tokio::task::spawn_blocking(move || {
@@ -295,10 +296,28 @@ impl AppState {
                 .unwrap_or_default();
 
                 if !results.is_empty() {
-                    let mut idx = state.index.write().await;
-                    for (id, hash) in results {
-                        idx.set_item_dhash(&id, hash);
-                        computed_count += 1;
+                    let batch_len = results.len();
+                    let snapshot_opt = {
+                        let mut idx = state.index.write().await;
+                        for (id, hash) in results {
+                            idx.set_item_dhash(&id, hash);
+                            computed_count += 1;
+                            since_save += 1;
+                        }
+                        if since_save >= 256 || batch_len == 0 {
+                            since_save = 0;
+                            Some(idx.export_hash_cache())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snapshot) = snapshot_opt {
+                        let config_dir = state.config_dir.clone();
+                        let key = library_key.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::visual_hash::save_hash_cache(&config_dir, &key, &snapshot);
+                        })
+                        .await;
                     }
                 }
             }

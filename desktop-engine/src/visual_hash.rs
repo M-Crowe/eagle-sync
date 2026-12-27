@@ -1,5 +1,6 @@
 use core_protocol::compute_dhash_from_luma_9x8;
 use image::imageops::FilterType;
+use image::ImageReader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -67,8 +68,10 @@ pub fn save_hash_cache(
 }
 
 /// Compute a 64-bit perceptual difference hash (dHash) from an image file path.
+/// Uses content-based format sniffing because Eagle 4.0 stores WebP bytes inside `*_thumbnail.png`.
 pub fn compute_dhash_from_path(path: &Path) -> Option<u64> {
-    let img = image::open(path).ok()?;
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let img = reader.decode().ok()?;
     let gray = img.resize_exact(9, 8, FilterType::Triangle).into_luma8();
     compute_dhash_from_luma_9x8(gray.as_raw())
 }
@@ -92,4 +95,35 @@ pub fn compute_sha256_file(path: &Path) -> Option<String> {
         let _ = write!(&mut out, "{:02x}", byte);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_protocol::dhash_hamming_distance;
+    use image::{ImageFormat, Rgb, RgbImage};
+
+    #[test]
+    fn decodes_webp_bytes_even_when_named_png() {
+        let tmp = std::env::temp_dir().join(format!("eagle-webp-thumb-{}", uuid::Uuid::new_v4()));
+        let _ = fs::create_dir_all(&tmp);
+        let mut img = RgbImage::new(64, 48);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgb([(x * 3) as u8, (y * 4) as u8, ((x + y) * 2) as u8]);
+        }
+        let png_real = tmp.join("real.png");
+        let webp_as_png = tmp.join("fake_thumbnail.png");
+        img.save_with_format(&png_real, ImageFormat::Png).unwrap();
+        img.save_with_format(&webp_as_png, ImageFormat::WebP).unwrap();
+
+        let h_png = compute_dhash_from_path(&png_real).expect("real png should hash");
+        let h_webp =
+            compute_dhash_from_path(&webp_as_png).expect("webp bytes with .png ext must hash");
+        assert!(
+            dhash_hamming_distance(h_png, h_webp) <= 2,
+            "expected matching dHash across PNG and WebP-as-PNG"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

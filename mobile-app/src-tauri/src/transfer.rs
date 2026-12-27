@@ -540,10 +540,14 @@ pub fn hydrate_candidate_hashes(
                 "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
             );
             if is_image {
-                if let Ok(img) = image::open(path) {
-                    let gray = img.resize_exact(9, 8, FilterType::Triangle).into_luma8();
-                    if let Some(hash) = compute_dhash_from_luma_9x8(gray.as_raw()) {
-                        cand.dhash = Some(format_dhash_hex(hash));
+                if let Ok(reader) = image::ImageReader::open(path) {
+                    if let Ok(reader) = reader.with_guessed_format() {
+                        if let Ok(img) = reader.decode() {
+                            let gray = img.resize_exact(9, 8, FilterType::Triangle).into_luma8();
+                            if let Some(hash) = compute_dhash_from_luma_9x8(gray.as_raw()) {
+                                cand.dhash = Some(format_dhash_hex(hash));
+                            }
+                        }
                     }
                 }
             }
