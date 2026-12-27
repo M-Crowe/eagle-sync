@@ -139,19 +139,52 @@ class ShareBridgePlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun pickFiles(invoke: Invoke) {
-    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-      addCategory(Intent.CATEGORY_OPENABLE)
-      type = "*/*"
-      putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
-      putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    val candidates = mutableListOf<Intent>()
+
+    // 1. Prefer Android 13+ system Photo Picker (clean gallery grid, multi-select photos/videos, no permissions).
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val maxItems = runCatching { MediaStore.getPickImagesMaxLimit() }.getOrDefault(100).coerceAtLeast(2)
+      candidates.add(
+        Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+          putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxItems)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      )
     }
-    activity.runOnUiThread {
-      try {
-        startActivityForResult(invoke, intent, "onPickFilesResult")
-      } catch (e: Exception) {
-        invoke.reject("Failed to open file picker: ${e.message}")
+
+    // 2. Fallback to system Gallery app (ACTION_PICK) for older Android or OEMs without Photo Picker.
+    candidates.add(
+      Intent(Intent.ACTION_PICK).apply {
+        setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
+    )
+
+    // 3. Final guaranteed fallback to DocumentsUI picker.
+    candidates.add(
+      Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "*/*"
+        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+    )
+
+    activity.runOnUiThread {
+      var lastError: Exception? = null
+      for (intent in candidates) {
+        try {
+          startActivityForResult(invoke, intent, "onPickFilesResult")
+          return@runOnUiThread
+        } catch (e: Exception) {
+          lastError = e
+          Log.w(TAG, "Media picker intent ${intent.action} unavailable: ${e.message}")
+        }
+      }
+      invoke.reject("Failed to open photo picker: ${lastError?.message ?: "no handler"}")
     }
   }
 
