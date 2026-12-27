@@ -35,6 +35,10 @@ const els = {
   queueSelectAllBtn: $('queueSelectAllBtn'),
   queueSelectToggleBtn: $('queueSelectToggleBtn'),
   skipDuplicatesBtn: $('skipDuplicatesBtn'),
+  dupScanBar: $('dupScanBar'),
+  dupScanText: $('dupScanText'),
+  dupScanCount: $('dupScanCount'),
+  dupScanFill: $('dupScanFill'),
   addMoreBtn: $('addMoreBtn'),
   clearQueueBtn: $('clearQueueBtn'),
   emptyDropZone: $('emptyDropZone'),
@@ -213,6 +217,8 @@ let qrScanner = null;
 let obQrScanner = null;
 let queueIdSeq = 0;
 let comparingQueueId = null;
+let dupScanHideTimer = null;
+let dupScanRecheckTimer = null;
 let lastRootBackAt = 0;
 let lastMetaSyncAt = 0;
 let metaSyncInFlight = null;
@@ -792,6 +798,11 @@ function clearQueue() {
   if (stagedPaths.length > 0) {
     api.cleanupStagedFiles(stagedPaths).catch(() => {});
   }
+  if (dupScanRecheckTimer) {
+    clearTimeout(dupScanRecheckTimer);
+    dupScanRecheckTimer = null;
+  }
+  setDupScanStatus({ visible: false });
   renderQueue();
 }
 
@@ -964,65 +975,180 @@ function openDuplicateCompareSheet(queueId) {
   els.duplicateCompareSheet.hidden = false;
 }
 
-async function checkQueueDuplicates(newItems) {
+function setDupScanStatus({ visible = true, text = '', countText = '', percent = null, mode = '' } = {}) {
+  if (!els.dupScanBar) return;
+  if (dupScanHideTimer) {
+    clearTimeout(dupScanHideTimer);
+    dupScanHideTimer = null;
+  }
+  els.dupScanBar.hidden = !visible;
+  if (!visible) return;
+  els.dupScanBar.classList.toggle('is-done', mode === 'done');
+  els.dupScanBar.classList.toggle('is-warn', mode === 'warn');
+  els.dupScanText.textContent = text;
+  els.dupScanCount.textContent = countText;
+  if (percent === null || Number.isNaN(percent)) {
+    els.dupScanFill.classList.add('is-indeterminate');
+    els.dupScanFill.style.width = '35%';
+  } else {
+    els.dupScanFill.classList.remove('is-indeterminate');
+    els.dupScanFill.style.width = `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
+  }
+}
+
+function scheduleHideDupScan(delayMs = 1500) {
+  if (dupScanHideTimer) clearTimeout(dupScanHideTimer);
+  dupScanHideTimer = setTimeout(() => {
+    dupScanHideTimer = null;
+    if (els.dupScanBar) els.dupScanBar.hidden = true;
+  }, delayMs);
+}
+
+async function checkQueueDuplicates(newItems, { isRecheck = false } = {}) {
   const dev = getActiveDevice();
   if (!dev || !state.connected || !Array.isArray(newItems) || newItems.length === 0) return;
 
-  const candidates = [];
-  const localPaths = {};
-  for (const it of newItems) {
-    if (!it || it.size <= 0) continue;
-    const cand = { client_id: it.id, filename: it.name, size: it.size };
-    if (it.source === 'path' && it.path) {
-      localPaths[it.id] = it.path;
-    } else if (it.source === 'file' && it.file) {
-      const hashes = await computeBrowserImageHashes(it.file);
-      if (hashes.sha256) cand.sha256 = hashes.sha256;
-      if (hashes.dhash) cand.dhash = hashes.dhash;
-      if (hashes.width > 0 && hashes.height > 0) {
-        it.width = hashes.width;
-        it.height = hashes.height;
-      }
-    }
-    candidates.push(cand);
+  if (dupScanRecheckTimer) {
+    clearTimeout(dupScanRecheckTimer);
+    dupScanRecheckTimer = null;
   }
-  if (candidates.length === 0) return;
+
+  const validItems = newItems.filter((it) => it && it.size > 0 && state.queue.some((q) => q.id === it.id));
+  if (validItems.length === 0) return;
+
+  const total = validItems.length;
+  let totalMatched = 0;
+  let stillIndexing = false;
+  let visualIndexed = 0;
+  let visualTotal = 0;
+
+  setDupScanStatus({
+    visible: true,
+    text: isRecheck ? '图库指纹就绪，正在自动复查…' : '正在计算图片指纹并查重…',
+    countText: `0 / ${total}`,
+    percent: total === 1 ? null : 4,
+    mode: ''
+  });
 
   try {
-    const res = await api.checkDuplicates({
-      deviceId: dev.device_id,
-      candidates,
-      localPaths
-    });
-    const matches = Array.isArray(res?.matches) ? res.matches : [];
-    if (matches.length === 0) return;
-    let changed = 0;
-    for (const m of matches) {
-      const target = state.queue.find((q) => q.id === m.client_id);
-      if (target) {
-        target.duplicateOf = {
-          id: m.existing_item_id,
-          name: m.existing_name,
-          match_kind: m.match_kind || 'filename_size',
-          similarity: typeof m.similarity === 'number' ? m.similarity : 100,
-          distance: typeof m.distance === 'number' ? m.distance : null,
-          ext: m.existing_ext || '',
-          size: Number(m.existing_size) || 0,
-          width: Number(m.existing_width) || 0,
-          height: Number(m.existing_height) || 0
-        };
-        changed++;
+    // Check item-by-item for small batches or chunks of 4 for larger batches so progress bar advances smoothly
+    const chunkSize = total <= 6 ? 1 : 4;
+    for (let offset = 0; offset < total; offset += chunkSize) {
+      const slice = validItems.slice(offset, offset + chunkSize);
+      const candidates = [];
+      const localPaths = {};
+      for (const it of slice) {
+        const cand = { client_id: it.id, filename: it.name, size: it.size };
+        if (it.source === 'path' && it.path) {
+          localPaths[it.id] = it.path;
+        } else if (it.source === 'file' && it.file) {
+          const hashes = await computeBrowserImageHashes(it.file);
+          if (hashes.sha256) cand.sha256 = hashes.sha256;
+          if (hashes.dhash) cand.dhash = hashes.dhash;
+          if (hashes.width > 0 && hashes.height > 0) {
+            it.width = hashes.width;
+            it.height = hashes.height;
+          }
+        }
+        candidates.push(cand);
       }
+
+      const res = await api.checkDuplicates({
+        deviceId: dev.device_id,
+        candidates,
+        localPaths
+      });
+
+      if (res?.visual_indexing) {
+        stillIndexing = true;
+        visualIndexed = Number(res.visual_indexed) || 0;
+        visualTotal = Number(res.visual_total) || 0;
+      }
+
+      const matches = Array.isArray(res?.matches) ? res.matches : [];
+      if (matches.length > 0) {
+        let changed = 0;
+        for (const m of matches) {
+          const target = state.queue.find((q) => q.id === m.client_id);
+          if (target) {
+            target.duplicateOf = {
+              id: m.existing_item_id,
+              name: m.existing_name,
+              match_kind: m.match_kind || 'filename_size',
+              similarity: typeof m.similarity === 'number' ? m.similarity : 100,
+              distance: typeof m.distance === 'number' ? m.distance : null,
+              ext: m.existing_ext || '',
+              size: Number(m.existing_size) || 0,
+              width: Number(m.existing_width) || 0,
+              height: Number(m.existing_height) || 0
+            };
+            changed++;
+            totalMatched++;
+          }
+        }
+        if (changed > 0) {
+          renderQueue();
+        }
+      }
+
+      const done = Math.min(total, offset + slice.length);
+      setDupScanStatus({
+        visible: true,
+        text: '正在查重比对…',
+        countText: `${done} / ${total}`,
+        percent: Math.round((done / total) * 100),
+        mode: ''
+      });
     }
-    if (changed > 0) {
-      renderQueue();
-      showToast(`发现 ${changed} 项可能与 Eagle 重复，点击角标可对比`);
+
+    if (stillIndexing) {
+      const idxPct = visualTotal > 0 ? Math.round((visualIndexed / visualTotal) * 100) : null;
+      setDupScanStatus({
+        visible: true,
+        text: '桌面图库建立视觉指纹中，完成后自动复查',
+        countText: visualTotal > 0 ? `${visualIndexed} / ${visualTotal}` : '',
+        percent: idxPct,
+        mode: 'warn'
+      });
+      dupScanRecheckTimer = setTimeout(() => {
+        dupScanRecheckTimer = null;
+        const pending = state.queue.filter((it) => it.status === 'pending' && !it.duplicateOf);
+        if (pending.length > 0 && state.connected) {
+          checkQueueDuplicates(pending, { isRecheck: true });
+        }
+      }, 2000);
+      return;
+    }
+
+    if (totalMatched > 0) {
+      setDupScanStatus({
+        visible: true,
+        text: `发现 ${totalMatched} 项重复或相似，点击角标可对比`,
+        countText: `${total} / ${total}`,
+        percent: 100,
+        mode: 'warn'
+      });
+      scheduleHideDupScan(3200);
+    } else {
+      setDupScanStatus({
+        visible: true,
+        text: '查重完成 · 未发现重复',
+        countText: `${total} / ${total}`,
+        percent: 100,
+        mode: 'done'
+      });
+      scheduleHideDupScan(1600);
     }
   } catch (err) {
     console.warn('[checkQueueDuplicates] failed:', err);
-    if (state.connected) {
-      showToast(`查重失败: ${err?.message || '请检查连接'}`);
-    }
+    setDupScanStatus({
+      visible: true,
+      text: `查重失败：${err?.message || '请检查连接'}`,
+      countText: '',
+      percent: 0,
+      mode: 'warn'
+    });
+    scheduleHideDupScan(3200);
   }
 }
 

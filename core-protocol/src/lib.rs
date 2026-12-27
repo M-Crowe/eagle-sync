@@ -304,6 +304,9 @@ pub struct DuplicateCheckRequest {
 #[serde(default)]
 pub struct DuplicateCheckResponse {
     pub matches: Vec<DuplicateMatch>,
+    pub visual_indexed: usize,
+    pub visual_total: usize,
+    pub visual_indexing: bool,
 }
 
 /// Extracted EXIF metadata fields for an image item.
@@ -568,6 +571,9 @@ mod tests {
                 existing_width: 1920,
                 existing_height: 1080,
             }],
+            visual_indexed: 100,
+            visual_total: 100,
+            visual_indexing: false,
         };
         let dup_resp_back: DuplicateCheckResponse =
             serde_json::from_str(&serde_json::to_string(&dup_resp).unwrap()).unwrap();

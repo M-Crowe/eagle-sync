@@ -9,7 +9,7 @@ use core_protocol::{
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
@@ -37,6 +37,9 @@ pub struct AppState {
     pub token_gen_tx: watch::Sender<u64>,
     pub shutdown_tx: watch::Sender<bool>,
     pub client_count: AtomicUsize,
+    pub visual_hash_indexed: AtomicUsize,
+    pub visual_hash_total: AtomicUsize,
+    pub visual_hash_running: AtomicBool,
     pub import_tx: mpsc::Sender<ImportJob>,
 }
 
@@ -75,6 +78,9 @@ impl AppState {
             token_gen_tx,
             shutdown_tx,
             client_count: AtomicUsize::new(0),
+            visual_hash_indexed: AtomicUsize::new(0),
+            visual_hash_total: AtomicUsize::new(0),
+            visual_hash_running: AtomicBool::new(false),
             import_tx,
         })
     }
@@ -266,18 +272,36 @@ impl AppState {
         count
     }
 
+    /// Current `(indexed, total, running)` progress for background `dHash` warmup.
+    pub fn visual_hash_progress(&self) -> (usize, usize, bool) {
+        (
+            self.visual_hash_indexed.load(Ordering::Relaxed),
+            self.visual_hash_total.load(Ordering::Relaxed),
+            self.visual_hash_running.load(Ordering::Relaxed),
+        )
+    }
+
     /// Spawn a background worker that computes missing `dHash` values from thumbnails
     /// and persists them into `<config_dir>/visual-hash-cache.json`.
     pub fn spawn_visual_hash_warmup(self: &Arc<Self>, library_key: String) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
-            let jobs = {
+            let (jobs, total_lib) = {
                 let idx = state.index.read().await;
-                idx.pending_dhash_jobs()
+                let pending = idx.pending_dhash_jobs();
+                let total = idx.len();
+                (pending, total)
             };
+            let already_indexed = total_lib.saturating_sub(jobs.len());
+            state.visual_hash_total.store(total_lib, Ordering::Relaxed);
+            state
+                .visual_hash_indexed
+                .store(already_indexed, Ordering::Relaxed);
             if jobs.is_empty() {
+                state.visual_hash_running.store(false, Ordering::Relaxed);
                 return;
             }
+            state.visual_hash_running.store(true, Ordering::Relaxed);
             let total = jobs.len();
             let mut computed_count = 0usize;
             let mut since_save = 0usize;
@@ -294,6 +318,12 @@ impl AppState {
                 })
                 .await
                 .unwrap_or_default();
+
+                let processed = chunk.len();
+                let prev_indexed = state
+                    .visual_hash_indexed
+                    .fetch_add(processed, Ordering::Relaxed);
+                let _ = prev_indexed;
 
                 if !results.is_empty() {
                     let batch_len = results.len();
@@ -321,6 +351,9 @@ impl AppState {
                     }
                 }
             }
+
+            state.visual_hash_indexed.store(total_lib, Ordering::Relaxed);
+            state.visual_hash_running.store(false, Ordering::Relaxed);
 
             if computed_count > 0 {
                 let snapshot = {

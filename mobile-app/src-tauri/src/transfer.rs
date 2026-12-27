@@ -565,6 +565,7 @@ pub async fn check_duplicates(
     if candidates.is_empty() {
         return Ok(DuplicateCheckResponse {
             matches: Vec::new(),
+            ..Default::default()
         });
     }
 

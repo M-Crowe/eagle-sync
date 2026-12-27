@@ -715,7 +715,13 @@ async fn v2_items_check_duplicates(
     }
     let idx = state.index.read().await;
     let matches = idx.check_duplicates(&body.candidates);
-    Json(DuplicateCheckResponse { matches })
+    let (visual_indexed, visual_total, visual_indexing) = state.visual_hash_progress();
+    Json(DuplicateCheckResponse {
+        matches,
+        visual_indexed,
+        visual_total,
+        visual_indexing,
+    })
 }
 
 fn is_valid_item_id(id: &str) -> bool {
