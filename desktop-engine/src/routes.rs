@@ -698,6 +698,21 @@ async fn v2_items_check_duplicates(
     State(state): State<Arc<AppState>>,
     Json(body): Json<DuplicateCheckRequest>,
 ) -> impl IntoResponse {
+    let sizes_for_sha: std::collections::HashSet<u64> = body
+        .candidates
+        .iter()
+        .filter(|c| {
+            c.size > 0
+                && c.sha256
+                    .as_deref()
+                    .map(|s| s.trim().len() == 64)
+                    .unwrap_or(false)
+        })
+        .map(|c| c.size)
+        .collect();
+    if !sizes_for_sha.is_empty() {
+        state.ensure_sha256_for_sizes(&sizes_for_sha).await;
+    }
     let idx = state.index.read().await;
     let matches = idx.check_duplicates(&body.candidates);
     Json(DuplicateCheckResponse { matches })

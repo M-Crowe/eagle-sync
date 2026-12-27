@@ -231,9 +231,17 @@ pub async fn send_note_or_bookmark(
 pub async fn check_duplicates(
     state: State<'_, AppCore>,
     device_id: String,
-    candidates: Vec<DuplicateCandidate>,
+    mut candidates: Vec<DuplicateCandidate>,
+    local_paths: Option<std::collections::HashMap<String, String>>,
 ) -> Result<DuplicateCheckResponse, String> {
     let device = require_device(&state.store, &device_id)?;
+    if let Some(paths_map) = local_paths.filter(|m| !m.is_empty()) {
+        candidates = tokio::task::spawn_blocking(move || {
+            transfer::hydrate_candidate_hashes(candidates, &paths_map)
+        })
+        .await
+        .map_err(|e| format!("hash task failed: {}", e))?;
+    }
     transfer::check_duplicates(&state.http, &device, candidates).await
 }
 

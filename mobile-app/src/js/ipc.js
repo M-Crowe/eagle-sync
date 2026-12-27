@@ -95,9 +95,13 @@ export const api = {
   sendNoteOrBookmark: ({ deviceId, note }) =>
     invokeCmd('send_note_or_bookmark', { deviceId, note }),
 
-  checkDuplicates: ({ deviceId, candidates }) =>
+  checkDuplicates: ({ deviceId, candidates, localPaths }) =>
     isTauriRuntime() && Array.isArray(candidates) && candidates.length > 0
-      ? invokeCmd('check_duplicates', { deviceId, candidates })
+      ? invokeCmd('check_duplicates', {
+          deviceId,
+          candidates,
+          localPaths: localPaths && Object.keys(localPaths).length > 0 ? localPaths : null
+        })
       : Promise.resolve({ matches: [] }),
 
   saveItemsToGallery: ({ deviceId, items }) =>

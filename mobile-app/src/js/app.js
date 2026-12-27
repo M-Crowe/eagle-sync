@@ -178,6 +178,9 @@ const els = {
   itemMetaThumbWrap: $('itemMetaThumbWrap'),
   itemMetaModeBadge: $('itemMetaModeBadge'),
   itemMetaNameInput: $('itemMetaNameInput'),
+  itemMetaDupBanner: $('itemMetaDupBanner'),
+  itemMetaDupText: $('itemMetaDupText'),
+  itemMetaDupCompareBtn: $('itemMetaDupCompareBtn'),
   itemMetaStarClearBtn: $('itemMetaStarClearBtn'),
   itemMetaStars: $('itemMetaStars'),
   itemMetaAddTagBtn: $('itemMetaAddTagBtn'),
@@ -188,6 +191,18 @@ const els = {
   itemMetaWebsiteInput: $('itemMetaWebsiteInput'),
   itemMetaResetBtn: $('itemMetaResetBtn'),
   itemMetaDoneBtn: $('itemMetaDoneBtn'),
+  duplicateCompareSheet: $('duplicateCompareSheet'),
+  dupCompareMatchPill: $('dupCompareMatchPill'),
+  dupCompareCloseBtn: $('dupCompareCloseBtn'),
+  dupCompareLocalWrap: $('dupCompareLocalWrap'),
+  dupCompareLocalName: $('dupCompareLocalName'),
+  dupCompareLocalMeta: $('dupCompareLocalMeta'),
+  dupCompareEagleWrap: $('dupCompareEagleWrap'),
+  dupCompareEagleName: $('dupCompareEagleName'),
+  dupCompareEagleMeta: $('dupCompareEagleMeta'),
+  dupCompareHint: $('dupCompareHint'),
+  dupCompareKeepBtn: $('dupCompareKeepBtn'),
+  dupCompareRemoveBtn: $('dupCompareRemoveBtn'),
   toast: $('toast')
 };
 
@@ -197,6 +212,7 @@ let libObserver = null;
 let qrScanner = null;
 let obQrScanner = null;
 let queueIdSeq = 0;
+let comparingQueueId = null;
 let lastRootBackAt = 0;
 let lastMetaSyncAt = 0;
 let metaSyncInFlight = null;
@@ -571,6 +587,12 @@ function renderQueue() {
       img.src = item.previewUrl;
       img.alt = item.name;
       img.loading = 'lazy';
+      img.onload = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          item.width = img.naturalWidth;
+          item.height = img.naturalHeight;
+        }
+      };
       img.onerror = () => {
         item.previewFailed = true;
         tile.replaceChildren(createThumbFallbackEl(ext, item.name));
@@ -634,10 +656,19 @@ function appendQueueDecorations(tile, item, ext) {
   }
 
   if (item.duplicateOf) {
-    const dup = document.createElement('span');
-    dup.className = 'dup-badge';
-    dup.textContent = '已存在';
+    const dup = document.createElement('button');
+    dup.type = 'button';
+    const isExact = isExactDuplicate(item.duplicateOf);
+    dup.className = `dup-badge ${isExact ? 'is-exact' : 'is-similar'}`;
+    dup.textContent = formatDuplicateBadgeText(item.duplicateOf);
+    dup.title = '点击对比重复图片';
     if (hasVideo) dup.style.top = '25px';
+    dup.addEventListener('pointerdown', (e) => e.stopPropagation());
+    dup.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openDuplicateCompareSheet(item.id);
+    });
     tile.appendChild(dup);
   }
 
@@ -764,26 +795,229 @@ function clearQueue() {
   renderQueue();
 }
 
+function isExactDuplicate(dup) {
+  return dup?.match_kind === 'exact_hash' || dup?.match_kind === 'filename_size' || !dup?.match_kind;
+}
+
+function formatDuplicateBadgeText(dup) {
+  if (!dup) return '已存在';
+  if (dup.match_kind === 'visual_similar') {
+    return `相似 ${dup.similarity || 90}%`;
+  }
+  if (dup.match_kind === 'visual_exact') {
+    return '同图';
+  }
+  return '已存在';
+}
+
+function formatDuplicateDetailText(dup) {
+  if (!dup) return '检测到与 Eagle 已有素材重复';
+  switch (dup.match_kind) {
+    case 'exact_hash':
+      return '内容完全一致 (SHA-256)';
+    case 'filename_size':
+      return '文件名与体积完全相同';
+    case 'visual_exact':
+      return '画面完全一致 (dHash 100%)';
+    case 'visual_similar':
+      return `画面高度相似 · ${dup.similarity || 90}%`;
+    default:
+      return '检测到与 Eagle 已有素材重复';
+  }
+}
+
+async function computeBrowserImageHashes(file) {
+  const result = { sha256: null, dhash: null, width: 0, height: 0 };
+  if (!file) return result;
+  try {
+    if (globalThis.crypto?.subtle?.digest) {
+      const buf = await file.arrayBuffer();
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
+      result.sha256 = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {
+    // non-fatal SHA-256 fallback
+  }
+
+  if (String(file.type || '').startsWith('image/')) {
+    try {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = reject;
+          el.src = url;
+        });
+        result.width = img.naturalWidth || 0;
+        result.height = img.naturalHeight || 0;
+        const canvas = document.createElement('canvas');
+        canvas.width = 9;
+        canvas.height = 8;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, 9, 8);
+          const data = ctx.getImageData(0, 0, 9, 8).data;
+          const luma = new Uint8Array(72);
+          for (let i = 0; i < 72; i++) {
+            const p = i * 4;
+            luma[i] = Math.round(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+          }
+          let hash = 0n;
+          for (let y = 0; y < 8; y++) {
+            const row = y * 9;
+            for (let x = 0; x < 8; x++) {
+              if (luma[row + x] > luma[row + x + 1]) {
+                hash |= 1n << BigInt(y * 8 + x);
+              }
+            }
+          }
+          result.dhash = hash.toString(16).padStart(16, '0');
+        }
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      // non-fatal canvas dHash fallback
+    }
+  }
+  return result;
+}
+
+function openDuplicateCompareSheet(queueId) {
+  const item = state.queue.find((q) => q.id === queueId);
+  if (!item || !item.duplicateOf) return;
+  const dup = item.duplicateOf;
+  comparingQueueId = queueId;
+
+  closeStarPopover();
+  closeAllSheets();
+  comparingQueueId = queueId;
+
+  const isExact = isExactDuplicate(dup);
+  els.dupCompareMatchPill.textContent = formatDuplicateDetailText(dup);
+  els.dupCompareMatchPill.classList.toggle('is-exact', isExact);
+
+  const localExt = getExtFromName(item.name, item.mime);
+  els.dupCompareLocalWrap.innerHTML = '';
+  if (item.previewUrl && !item.previewFailed) {
+    const img = document.createElement('img');
+    img.src = item.previewUrl;
+    img.alt = item.name || '手机待传';
+    img.onerror = () => {
+      els.dupCompareLocalWrap.replaceChildren(createThumbFallbackEl(localExt, item.name));
+    };
+    els.dupCompareLocalWrap.appendChild(img);
+  } else {
+    els.dupCompareLocalWrap.appendChild(createThumbFallbackEl(localExt, item.name));
+  }
+  els.dupCompareLocalName.textContent = item.name || '待上传素材';
+  const localDims = item.width && item.height ? `${item.width}×${item.height} · ` : '';
+  els.dupCompareLocalMeta.textContent = `${localDims}${formatBytes(item.size)}`;
+
+  const eagleExt = dup.ext || localExt;
+  const eagleThumbUrl = buildItemThumbUrl({ id: dup.id });
+  els.dupCompareEagleWrap.innerHTML = '';
+  if (eagleThumbUrl) {
+    const img = document.createElement('img');
+    img.src = eagleThumbUrl;
+    img.alt = dup.name || 'Eagle 已有';
+    img.onerror = () => {
+      els.dupCompareEagleWrap.replaceChildren(createThumbFallbackEl(eagleExt, dup.name));
+    };
+    els.dupCompareEagleWrap.appendChild(img);
+  } else {
+    els.dupCompareEagleWrap.appendChild(createThumbFallbackEl(eagleExt, dup.name));
+  }
+  els.dupCompareEagleName.textContent = dup.ext ? `${dup.name}.${dup.ext}` : dup.name || 'Eagle 素材';
+  const eagleDims = dup.width && dup.height ? `${dup.width}×${dup.height} · ` : '';
+  els.dupCompareEagleMeta.textContent = `${eagleDims}${formatBytes(dup.size || 0)}`;
+
+  // Helpful comparison tip
+  const tips = [];
+  if (item.width && item.height && dup.width && dup.height) {
+    const localArea = item.width * item.height;
+    const eagleArea = dup.width * dup.height;
+    if (localArea > eagleArea * 1.05) {
+      tips.push('手机原图分辨率更高');
+    } else if (eagleArea > localArea * 1.05) {
+      tips.push('Eagle 已有版本分辨率更高');
+    } else if (localArea === eagleArea) {
+      tips.push('两边分辨率一致');
+    }
+  }
+  if (item.size > 0 && dup.size > 0) {
+    if (item.size === dup.size) {
+      tips.push('文件体积完全相同');
+    } else if (item.size > dup.size) {
+      tips.push(`手机文件更大 (+${formatBytes(item.size - dup.size)})`);
+    } else {
+      tips.push(`Eagle 文件更大 (+${formatBytes(dup.size - item.size)})`);
+    }
+  }
+  els.dupCompareHint.hidden = tips.length === 0;
+  els.dupCompareHint.textContent = tips.join(' · ');
+
+  els.sheetBackdrop.hidden = false;
+  els.duplicateCompareSheet.hidden = false;
+}
+
 async function checkQueueDuplicates(newItems) {
   const dev = getActiveDevice();
   if (!dev || !state.connected || !Array.isArray(newItems) || newItems.length === 0) return;
-  const candidates = newItems
-    .filter((it) => it.size > 0)
-    .map((it) => ({ client_id: it.id, filename: it.name, size: it.size }));
+
+  const candidates = [];
+  const localPaths = {};
+  for (const it of newItems) {
+    if (!it || it.size <= 0) continue;
+    const cand = { client_id: it.id, filename: it.name, size: it.size };
+    if (it.source === 'path' && it.path) {
+      localPaths[it.id] = it.path;
+    } else if (it.source === 'file' && it.file) {
+      const hashes = await computeBrowserImageHashes(it.file);
+      if (hashes.sha256) cand.sha256 = hashes.sha256;
+      if (hashes.dhash) cand.dhash = hashes.dhash;
+      if (hashes.width > 0 && hashes.height > 0) {
+        it.width = hashes.width;
+        it.height = hashes.height;
+      }
+    }
+    candidates.push(cand);
+  }
   if (candidates.length === 0) return;
+
   try {
-    const res = await api.checkDuplicates({ deviceId: dev.device_id, candidates });
+    const res = await api.checkDuplicates({
+      deviceId: dev.device_id,
+      candidates,
+      localPaths
+    });
     const matches = Array.isArray(res?.matches) ? res.matches : [];
     if (matches.length === 0) return;
-    let changed = false;
+    let changed = 0;
     for (const m of matches) {
       const target = state.queue.find((q) => q.id === m.client_id);
       if (target) {
-        target.duplicateOf = { id: m.existing_item_id, name: m.existing_name };
-        changed = true;
+        target.duplicateOf = {
+          id: m.existing_item_id,
+          name: m.existing_name,
+          match_kind: m.match_kind || 'filename_size',
+          similarity: typeof m.similarity === 'number' ? m.similarity : 100,
+          distance: typeof m.distance === 'number' ? m.distance : null,
+          ext: m.existing_ext || '',
+          size: Number(m.existing_size) || 0,
+          width: Number(m.existing_width) || 0,
+          height: Number(m.existing_height) || 0
+        };
+        changed++;
       }
     }
-    if (changed) renderQueue();
+    if (changed > 0) {
+      renderQueue();
+      showToast(`发现 ${changed} 项可能与 Eagle 重复，点击角标可对比`);
+    }
   } catch {
     // non-fatal duplicate probe
   }
@@ -1565,6 +1799,15 @@ function renderItemMetaSheet() {
 
   updateItemMetaModeBadge(item);
 
+  if (els.itemMetaDupBanner) {
+    if (!isLib && item.duplicateOf) {
+      els.itemMetaDupBanner.hidden = false;
+      els.itemMetaDupText.textContent = formatDuplicateDetailText(item.duplicateOf);
+    } else {
+      els.itemMetaDupBanner.hidden = true;
+    }
+  }
+
   const eff = isLib ? state.libEditDraft : getEffectiveItemMeta(item);
   for (const btn of els.itemMetaStars.querySelectorAll('.item-star-btn')) {
     const val = Number(btn.dataset.star);
@@ -1708,11 +1951,13 @@ async function saveLibraryEdit() {
 
 function closeAllSheets() {
   stopQrScanner();
+  comparingQueueId = null;
   els.sheetBackdrop.hidden = true;
   els.deviceDrawer.hidden = true;
   els.folderSheet.hidden = true;
   els.tagSheet.hidden = true;
   els.itemMetaSheet.hidden = true;
+  els.duplicateCompareSheet.hidden = true;
   els.libFilterSheet.hidden = true;
   els.libColorSheet.hidden = true;
 }
@@ -1884,6 +2129,10 @@ async function performPairing(ip, port, token, fromOnboarding = false) {
     showToast(`已连接 ${paired.device_name || paired.last_ip}`);
     if (state.activeTab === 'library') {
       loadLibraryItems(true);
+    }
+    const pendingToCheck = state.queue.filter((it) => it.status === 'pending' && !it.duplicateOf);
+    if (pendingToCheck.length > 0) {
+      checkQueueDuplicates(pendingToCheck);
     }
   } catch (err) {
     const msg = err?.message || String(err);
@@ -3207,6 +3456,19 @@ function bindDomEvents() {
 
   // Per-Item Meta Inspector Sheet (Queue + Library Edit)
   els.itemMetaCloseBtn.addEventListener('click', closeAllSheets);
+  els.itemMetaDupCompareBtn.addEventListener('click', () => {
+    if (state.editingQueueId) openDuplicateCompareSheet(state.editingQueueId);
+  });
+  els.dupCompareCloseBtn.addEventListener('click', closeAllSheets);
+  els.dupCompareKeepBtn.addEventListener('click', closeAllSheets);
+  els.dupCompareRemoveBtn.addEventListener('click', () => {
+    const id = comparingQueueId;
+    closeAllSheets();
+    if (id) {
+      removeQueueItem(id);
+      showToast('已移除重复图片');
+    }
+  });
   els.itemMetaDoneBtn.addEventListener('click', () => {
     if (state.itemMetaMode === 'lib-single' || state.itemMetaMode === 'lib-batch') {
       saveLibraryEdit();
@@ -3412,6 +3674,10 @@ function handleAndroidBack() {
     } else {
       closeAllSheets();
     }
+    return true;
+  }
+  if (!els.duplicateCompareSheet.hidden) {
+    closeAllSheets();
     return true;
   }
   if (!els.itemMetaSheet.hidden) {

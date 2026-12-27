@@ -214,6 +214,51 @@ pub struct CreateNoteResponse {
     pub error: Option<String>,
 }
 
+/// Maximum Hamming distance (out of 64 bits) treated as visually similar.
+pub const DHASH_MAX_DISTANCE: u32 = 6;
+
+/// Compute a 64-bit difference hash (dHash) from a 9x8 row-major grayscale luminance buffer.
+pub fn compute_dhash_from_luma_9x8(luma: &[u8]) -> Option<u64> {
+    if luma.len() < 9 * 8 {
+        return None;
+    }
+    let mut hash: u64 = 0;
+    for y in 0..8usize {
+        let row = y * 9;
+        for x in 0..8usize {
+            if luma[row + x] > luma[row + x + 1] {
+                hash |= 1u64 << (y * 8 + x);
+            }
+        }
+    }
+    Some(hash)
+}
+
+/// Format a 64-bit dHash as a 16-char lowercase hexadecimal string.
+pub fn format_dhash_hex(hash: u64) -> String {
+    format!("{:016x}", hash)
+}
+
+/// Parse a 16-char hexadecimal dHash string.
+pub fn parse_dhash_hex(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    if trimmed.is_empty() || trimmed.len() > 16 {
+        return None;
+    }
+    u64::from_str_radix(trimmed, 16).ok()
+}
+
+/// Hamming distance between two 64-bit dHash fingerprints.
+pub fn dhash_hamming_distance(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+/// Convert a 64-bit dHash Hamming distance into a 0..=100 similarity percentage.
+pub fn dhash_similarity_percent(distance: u32) -> u8 {
+    let clamped = distance.min(64);
+    (((64 - clamped) * 100) / 64) as u8
+}
+
 /// Candidate file metadata sent by a client to check for existing library duplicates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -221,6 +266,10 @@ pub struct DuplicateCandidate {
     pub client_id: String,
     pub filename: String,
     pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dhash: Option<String>,
 }
 
 /// Matched duplicate entry found in the active library index.
@@ -230,6 +279,17 @@ pub struct DuplicateMatch {
     pub client_id: String,
     pub existing_item_id: String,
     pub existing_name: String,
+    /// Match method: `"exact_hash"`, `"filename_size"`, `"visual_exact"`, or `"visual_similar"`.
+    pub match_kind: String,
+    /// Similarity percentage (`100` for exact matches).
+    pub similarity: u8,
+    /// Hamming distance (`0..=64`) when matched via perceptual `dHash`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance: Option<u8>,
+    pub existing_ext: String,
+    pub existing_size: u64,
+    pub existing_width: u32,
+    pub existing_height: u32,
 }
 
 /// Request body for `POST /v2/items/check-duplicates`.
@@ -487,6 +547,8 @@ mod tests {
                 client_id: "c-1".to_string(),
                 filename: "photo.png".to_string(),
                 size: 12345,
+                sha256: Some("a".repeat(64)),
+                dhash: Some("0123456789abcdef".to_string()),
             }],
         };
         let dup_req_back: DuplicateCheckRequest =
@@ -498,11 +560,25 @@ mod tests {
                 client_id: "c-1".to_string(),
                 existing_item_id: "item-1".to_string(),
                 existing_name: "photo".to_string(),
+                match_kind: "visual_similar".to_string(),
+                similarity: 96,
+                distance: Some(2),
+                existing_ext: "png".to_string(),
+                existing_size: 12345,
+                existing_width: 1920,
+                existing_height: 1080,
             }],
         };
         let dup_resp_back: DuplicateCheckResponse =
             serde_json::from_str(&serde_json::to_string(&dup_resp).unwrap()).unwrap();
         assert_eq!(dup_resp_back, dup_resp);
+
+        let sample_luma: Vec<u8> = (0..72u8).collect();
+        let h = compute_dhash_from_luma_9x8(&sample_luma).unwrap();
+        assert_eq!(dhash_hamming_distance(h, h), 0);
+        assert_eq!(parse_dhash_hex(&format_dhash_hex(h)), Some(h));
+        assert_eq!(dhash_similarity_percent(0), 100);
+        assert_eq!(dhash_similarity_percent(6), 90);
 
         let evt = WsEvent::ItemUpdated {
             item_ids: vec!["item-1".to_string(), "item-2".to_string()],

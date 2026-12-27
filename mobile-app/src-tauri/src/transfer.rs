@@ -483,6 +483,76 @@ pub async fn send_note_or_bookmark(
         .map_err(|e| format!("invalid /v2/note JSON ({}): {}", e, text))
 }
 
+/// Compute `SHA-256` and perceptual `dHash` on local staged files for duplicate comparison.
+pub fn hydrate_candidate_hashes(
+    mut candidates: Vec<DuplicateCandidate>,
+    local_paths: &std::collections::HashMap<String, String>,
+) -> Vec<DuplicateCandidate> {
+    use core_protocol::{compute_dhash_from_luma_9x8, format_dhash_hex};
+    use image::imageops::FilterType;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    for cand in &mut candidates {
+        let Some(path_str) = local_paths.get(&cand.client_id) else {
+            continue;
+        };
+        let path = Path::new(path_str);
+        if !path.is_file() {
+            continue;
+        }
+
+        if cand.sha256.is_none() {
+            if let Ok(mut file) = std::fs::File::open(path) {
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut ok = true;
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hasher.update(&buf[..n]),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let digest = hasher.finalize();
+                    let mut hex = String::with_capacity(64);
+                    for byte in digest {
+                        use std::fmt::Write;
+                        let _ = write!(&mut hex, "{:02x}", byte);
+                    }
+                    cand.sha256 = Some(hex);
+                }
+            }
+        }
+
+        if cand.dhash.is_none() {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_image = matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            );
+            if is_image {
+                if let Ok(img) = image::open(path) {
+                    let gray = img.resize_exact(9, 8, FilterType::Triangle).into_luma8();
+                    if let Some(hash) = compute_dhash_from_luma_9x8(gray.as_raw()) {
+                        cand.dhash = Some(format_dhash_hex(hash));
+                    }
+                }
+            }
+        }
+    }
+
+    candidates
+}
+
 pub async fn check_duplicates(
     client: &reqwest::Client,
     device: &PairedDevice,
@@ -499,7 +569,7 @@ pub async fn check_duplicates(
         .post(&url)
         .header(HEADER_AUTH_TOKEN, device.token.trim())
         .json(&DuplicateCheckRequest { candidates })
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("POST /v2/items/check-duplicates failed: {}", e))?;

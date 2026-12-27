@@ -242,20 +242,136 @@ impl AppState {
         Ok(parsed)
     }
 
-    pub async fn rebuild_index_from_path(&self, path: &str) -> usize {
+    pub async fn rebuild_index_from_path(self: &Arc<Self>, path: &str) -> usize {
         let lib_path = PathBuf::from(path);
-        let rebuilt = tokio::task::spawn_blocking(move || LibraryIndex::build_from_library(&lib_path))
-            .await
-            .unwrap_or_default();
+        let lib_key = path.to_string();
+        let config_dir = self.config_dir.clone();
+        let (rebuilt, has_pending) = tokio::task::spawn_blocking(move || {
+            let mut idx = LibraryIndex::build_from_library(&lib_path);
+            let cache = crate::visual_hash::load_hash_cache(&config_dir, &lib_key);
+            idx.apply_cached_hashes(&cache);
+            let has_pending = !idx.pending_dhash_jobs().is_empty();
+            (idx, has_pending)
+        })
+        .await
+        .unwrap_or_default();
+
         let count = rebuilt.len();
         *self.index.write().await = rebuilt;
+
+        if has_pending {
+            self.spawn_visual_hash_warmup(path.to_string());
+        }
+
         count
+    }
+
+    /// Spawn a background worker that computes missing `dHash` values from thumbnails
+    /// and persists them into `<config_dir>/visual-hash-cache.json`.
+    pub fn spawn_visual_hash_warmup(self: &Arc<Self>, library_key: String) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let jobs = {
+                let idx = state.index.read().await;
+                idx.pending_dhash_jobs()
+            };
+            if jobs.is_empty() {
+                return;
+            }
+            let total = jobs.len();
+            let mut computed_count = 0usize;
+            for chunk in jobs.chunks(64) {
+                let chunk_vec: Vec<(String, u64, i64, PathBuf)> = chunk.to_vec();
+                let results = tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::with_capacity(chunk_vec.len());
+                    for (id, _size, _mtime, path) in chunk_vec {
+                        if let Some(hash) = crate::visual_hash::compute_dhash_from_path(&path) {
+                            out.push((id, hash));
+                        }
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default();
+
+                if !results.is_empty() {
+                    let mut idx = state.index.write().await;
+                    for (id, hash) in results {
+                        idx.set_item_dhash(&id, hash);
+                        computed_count += 1;
+                    }
+                }
+            }
+
+            if computed_count > 0 {
+                let snapshot = {
+                    let idx = state.index.read().await;
+                    idx.export_hash_cache()
+                };
+                let config_dir = state.config_dir.clone();
+                let key = library_key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::visual_hash::save_hash_cache(&config_dir, &key, &snapshot);
+                })
+                .await;
+                eprintln!(
+                    "[desktop-engine] visual hash warmup done: {}/{} images indexed",
+                    computed_count, total
+                );
+            }
+        });
+    }
+
+    /// Lazily compute and cache SHA-256 hashes only for library items sharing a candidate byte size.
+    pub async fn ensure_sha256_for_sizes(&self, sizes: &HashSet<u64>) {
+        if sizes.is_empty() {
+            return;
+        }
+        let jobs = {
+            let idx = self.index.read().await;
+            idx.same_size_items_missing_sha(sizes)
+        };
+        if jobs.is_empty() {
+            return;
+        }
+
+        let computed = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(jobs.len());
+            for (id, _size, _mtime, path) in jobs {
+                if let Some(sha) = crate::visual_hash::compute_sha256_file(&path) {
+                    out.push((id, sha));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+
+        if computed.is_empty() {
+            return;
+        }
+
+        let snapshot = {
+            let mut idx = self.index.write().await;
+            for (id, sha) in computed {
+                idx.set_item_sha256(&id, sha);
+            }
+            idx.export_hash_cache()
+        };
+
+        if let Some(lib_key) = self.library_path.read().await.clone() {
+            let config_dir = self.config_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::visual_hash::save_hash_cache(&config_dir, &lib_key, &snapshot);
+            })
+            .await;
+        }
     }
 
     /// Fetch library metadata from the Eagle bridge, update state/index/mDNS,
     /// and optionally broadcast `MetaUpdated` + `LibrarySwitched` WebSocket events.
     pub async fn sync_library(
-        &self,
+        self: &Arc<Self>,
         broadcast_events: bool,
     ) -> Result<(InternalMetaResponse, usize), String> {
         let meta = self.fetch_merged_bridge_meta().await?;

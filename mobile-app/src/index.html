@@ -449,6 +449,11 @@
         </div>
       </div>
 
+      <div id="itemMetaDupBanner" class="item-dup-banner" hidden>
+        <span id="itemMetaDupText" class="item-dup-text">检测到与 Eagle 重复</span>
+        <button id="itemMetaDupCompareBtn" class="mini-warn-btn" type="button">对比</button>
+      </div>
+
       <div class="item-meta-section">
         <div class="section-head">
           <span class="section-label">★ 评分</span>
@@ -489,6 +494,39 @@
     <div class="item-meta-footer">
       <button id="itemMetaResetBtn" class="mini-ghost-btn" type="button">恢复全局默认</button>
       <button id="itemMetaDoneBtn" class="primary-small-btn item-done-btn" type="button">完成</button>
+    </div>
+  </section>
+
+  <!-- Duplicate Side-by-Side Comparison Half-Sheet -->
+  <section id="duplicateCompareSheet" class="bottom-sheet dup-compare-sheet" hidden role="dialog" aria-label="重复图片对比">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <div class="dup-compare-title-wrap">
+        <span class="sheet-title">重复图片对比</span>
+        <span id="dupCompareMatchPill" class="dup-match-pill">完全一致</span>
+      </div>
+      <button id="dupCompareCloseBtn" class="icon-circle-btn" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="sheet-body dup-compare-body">
+      <div class="dup-compare-grid">
+        <div class="dup-compare-card">
+          <span class="dup-compare-label">手机待传</span>
+          <div id="dupCompareLocalWrap" class="dup-compare-img-wrap"></div>
+          <div id="dupCompareLocalName" class="dup-compare-name"></div>
+          <div id="dupCompareLocalMeta" class="dup-compare-meta mono"></div>
+        </div>
+        <div class="dup-compare-card">
+          <span class="dup-compare-label is-eagle">Eagle 已有</span>
+          <div id="dupCompareEagleWrap" class="dup-compare-img-wrap"></div>
+          <div id="dupCompareEagleName" class="dup-compare-name"></div>
+          <div id="dupCompareEagleMeta" class="dup-compare-meta mono"></div>
+        </div>
+      </div>
+      <div id="dupCompareHint" class="dup-compare-hint" hidden></div>
+    </div>
+    <div class="dup-compare-footer">
+      <button id="dupCompareKeepBtn" class="mini-ghost-btn dup-footer-btn" type="button">仍要上传</button>
+      <button id="dupCompareRemoveBtn" class="primary-small-btn dup-footer-btn is-danger" type="button">移除此图（避免重复）</button>
     </div>
   </section>
 

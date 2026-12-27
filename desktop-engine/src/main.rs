@@ -3,6 +3,7 @@ mod index;
 mod mdns;
 mod routes;
 mod state;
+mod visual_hash;
 
 use crate::config::load_or_create_config;
 use crate::routes::build_router;

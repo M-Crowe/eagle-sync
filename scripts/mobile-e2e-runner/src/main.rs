@@ -224,11 +224,13 @@ async fn main() {
                 client_id: "c1".to_string(),
                 filename: cfg.download_name.clone(),
                 size: cfg.download_size,
+                ..Default::default()
             },
             DuplicateCandidate {
                 client_id: "c2".to_string(),
                 filename: "brand_new_unique.png".to_string(),
                 size: 123456,
+                ..Default::default()
             },
         ],
     )
@@ -237,6 +239,8 @@ async fn main() {
     assert_eq!(dup_res.matches.len(), 1);
     assert_eq!(dup_res.matches[0].client_id, "c1");
     assert_eq!(dup_res.matches[0].existing_item_id, cfg.download_id);
+    assert_eq!(dup_res.matches[0].match_kind, "filename_size");
+    assert_eq!(dup_res.matches[0].similarity, 100);
 
     // 5. Send bookmark + text-only note via POST /v2/note
     let bookmark_res = transfer::send_note_or_bookmark(

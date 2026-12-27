@@ -1,6 +1,8 @@
+use crate::visual_hash::{compute_sha256_file, CachedVisualHash};
 use core_protocol::{
-    DuplicateCandidate, DuplicateMatch, InternalUpdateItemRequest, ItemSummary, PagedItemsResponse,
-    PaletteColor,
+    dhash_hamming_distance, dhash_similarity_percent, parse_dhash_hex, DuplicateCandidate,
+    DuplicateMatch, InternalUpdateItemRequest, ItemSummary, PagedItemsResponse, PaletteColor,
+    DHASH_MAX_DISTANCE,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +25,8 @@ pub struct IndexedItem {
     pub tags_lower: Vec<String>,
     pub thumb_path: Option<PathBuf>,
     pub file_path: Option<PathBuf>,
+    pub dhash: Option<u64>,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -32,6 +36,8 @@ pub struct LibraryIndex {
     by_id: HashMap<String, usize>,
     /// O(1) duplicate lookup keyed by `(stem_lower, ext_lower, size)`.
     dedup_map: HashMap<(String, String, u64), usize>,
+    /// Size buckets for instant O(1) lazy SHA-256 duplicate comparison.
+    size_map: HashMap<u64, Vec<usize>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -150,6 +156,7 @@ impl LibraryIndex {
 
         let mut by_id = HashMap::with_capacity(items.len());
         let mut dedup_map = HashMap::with_capacity(items.len());
+        let mut size_map: HashMap<u64, Vec<usize>> = HashMap::new();
         for (idx, item) in items.iter().enumerate() {
             by_id.insert(item.summary.id.clone(), idx);
             let stem_lower = derive_stem_lower(&item.summary.name, &item.ext_lower);
@@ -158,12 +165,16 @@ impl LibraryIndex {
                     .entry((stem_lower, item.ext_lower.clone(), item.summary.size))
                     .or_insert(idx);
             }
+            if item.summary.size > 0 {
+                size_map.entry(item.summary.size).or_default().push(idx);
+            }
         }
 
         Self {
             items,
             by_id,
             dedup_map,
+            size_map,
         }
     }
 
@@ -171,26 +182,219 @@ impl LibraryIndex {
         self.items.len()
     }
 
+    /// Apply cached visual/content hashes when `size` and `mtime` still match.
+    pub fn apply_cached_hashes(&mut self, cache: &HashMap<String, CachedVisualHash>) {
+        for item in &mut self.items {
+            if let Some(entry) = cache.get(&item.summary.id) {
+                if entry.size == item.summary.size && entry.mtime == item.summary.mtime {
+                    if let Some(ref hex) = entry.dhash {
+                        item.dhash = parse_dhash_hex(hex);
+                    }
+                    if let Some(ref sha) = entry.sha256 {
+                        if !sha.trim().is_empty() {
+                            item.sha256 = Some(sha.trim().to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return `(item_id, size, mtime, source_path)` for image items missing a cached `dHash`.
+    pub fn pending_dhash_jobs(&self) -> Vec<(String, u64, i64, PathBuf)> {
+        let mut jobs = Vec::new();
+        for item in &self.items {
+            if item.dhash.is_some() {
+                continue;
+            }
+            let source = item.thumb_path.clone().or_else(|| {
+                if IMAGE_FALLBACK_EXTS.contains(&item.ext_lower.as_str()) {
+                    item.file_path.clone()
+                } else {
+                    None
+                }
+            });
+            if let Some(path) = source {
+                jobs.push((item.summary.id.clone(), item.summary.size, item.summary.mtime, path));
+            }
+        }
+        jobs
+    }
+
+    pub fn set_item_dhash(&mut self, item_id: &str, dhash: u64) {
+        if let Some(&idx) = self.by_id.get(item_id) {
+            self.items[idx].dhash = Some(dhash);
+        }
+    }
+
+    pub fn set_item_sha256(&mut self, item_id: &str, sha256: String) {
+        if let Some(&idx) = self.by_id.get(item_id) {
+            self.items[idx].sha256 = Some(sha256.to_ascii_lowercase());
+        }
+    }
+
+    /// Return `(item_id, size, mtime, path)` for items matching a candidate byte size that lack `sha256`.
+    pub fn same_size_items_missing_sha(&self, sizes: &HashSet<u64>) -> Vec<(String, u64, i64, PathBuf)> {
+        let mut jobs = Vec::new();
+        let mut seen = HashSet::new();
+        for size in sizes {
+            if let Some(indices) = self.size_map.get(size) {
+                for &idx in indices {
+                    let item = &self.items[idx];
+                    if item.sha256.is_none() && seen.insert(idx) {
+                        if let Some(ref path) = item.file_path {
+                            jobs.push((
+                                item.summary.id.clone(),
+                                item.summary.size,
+                                item.summary.mtime,
+                                path.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    pub fn export_hash_cache(&self) -> HashMap<String, CachedVisualHash> {
+        let mut out = HashMap::new();
+        for item in &self.items {
+            if item.dhash.is_some() || item.sha256.is_some() {
+                out.insert(
+                    item.summary.id.clone(),
+                    CachedVisualHash {
+                        size: item.summary.size,
+                        mtime: item.summary.mtime,
+                        dhash: item.dhash.map(core_protocol::format_dhash_hex),
+                        sha256: item.sha256.clone(),
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Check duplicate candidates using multi-tier matching:
+    /// 1. Exact `SHA-256` content hash (within same-size bucket)
+    /// 2. Exact `(stem_lower, ext_lower, size)`
+    /// 3. Perceptual 64-bit `dHash` (Hamming distance `<= DHASH_MAX_DISTANCE`)
     pub fn check_duplicates(&self, candidates: &[DuplicateCandidate]) -> Vec<DuplicateMatch> {
         let mut matches = Vec::new();
         for candidate in candidates {
-            let (stem_lower, ext_lower) = split_filename_stem_ext(&candidate.filename);
-            if stem_lower.is_empty() {
-                continue;
-            }
-            if let Some(&idx) = self
-                .dedup_map
-                .get(&(stem_lower, ext_lower, candidate.size))
-            {
-                let item = &self.items[idx];
-                matches.push(DuplicateMatch {
-                    client_id: candidate.client_id.clone(),
-                    existing_item_id: item.summary.id.clone(),
-                    existing_name: item.summary.name.clone(),
-                });
+            let matched = self
+                .match_by_sha256(candidate)
+                .or_else(|| self.match_by_filename_size(candidate))
+                .or_else(|| self.match_by_dhash(candidate));
+            if let Some(m) = matched {
+                matches.push(m);
             }
         }
         matches
+    }
+
+    fn build_duplicate_match(
+        client_id: &str,
+        item: &IndexedItem,
+        match_kind: &str,
+        similarity: u8,
+        distance: Option<u8>,
+    ) -> DuplicateMatch {
+        DuplicateMatch {
+            client_id: client_id.to_string(),
+            existing_item_id: item.summary.id.clone(),
+            existing_name: item.summary.name.clone(),
+            match_kind: match_kind.to_string(),
+            similarity,
+            distance,
+            existing_ext: item.summary.ext.clone(),
+            existing_size: item.summary.size,
+            existing_width: item.summary.width,
+            existing_height: item.summary.height,
+        }
+    }
+
+    fn match_by_sha256(&self, candidate: &DuplicateCandidate) -> Option<DuplicateMatch> {
+        let sha = candidate
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64)
+            .map(|s| s.to_ascii_lowercase())?;
+        let indices = self.size_map.get(&candidate.size)?;
+        for &idx in indices {
+            let item = &self.items[idx];
+            if item.sha256.as_deref() == Some(sha.as_str()) {
+                return Some(Self::build_duplicate_match(
+                    &candidate.client_id,
+                    item,
+                    "exact_hash",
+                    100,
+                    Some(0),
+                ));
+            }
+        }
+        None
+    }
+
+    fn match_by_filename_size(&self, candidate: &DuplicateCandidate) -> Option<DuplicateMatch> {
+        let (stem_lower, ext_lower) = split_filename_stem_ext(&candidate.filename);
+        if stem_lower.is_empty() {
+            return None;
+        }
+        let &idx = self
+            .dedup_map
+            .get(&(stem_lower, ext_lower, candidate.size))?;
+        Some(Self::build_duplicate_match(
+            &candidate.client_id,
+            &self.items[idx],
+            "filename_size",
+            100,
+            None,
+        ))
+    }
+
+    fn match_by_dhash(&self, candidate: &DuplicateCandidate) -> Option<DuplicateMatch> {
+        let cand_hash = parse_dhash_hex(candidate.dhash.as_deref()?)?;
+        let mut best: Option<(u32, usize)> = None;
+        for (idx, item) in self.items.iter().enumerate() {
+            let Some(item_hash) = item.dhash else {
+                continue;
+            };
+            let dist = dhash_hamming_distance(cand_hash, item_hash);
+            if dist <= DHASH_MAX_DISTANCE {
+                match best {
+                    None => best = Some((dist, idx)),
+                    Some((best_dist, _)) if dist < best_dist => best = Some((dist, idx)),
+                    _ => {}
+                }
+            }
+        }
+        let (dist, idx) = best?;
+        let kind = if dist == 0 {
+            "visual_exact"
+        } else {
+            "visual_similar"
+        };
+        let sim = dhash_similarity_percent(dist);
+        Some(Self::build_duplicate_match(
+            &candidate.client_id,
+            &self.items[idx],
+            kind,
+            sim,
+            Some(dist as u8),
+        ))
+    }
+
+    /// Compute missing SHA-256 hashes lazily for items in `sizes` (for direct calls/tests).
+    #[allow(dead_code)]
+    pub fn hydrate_sha256_for_sizes(&mut self, sizes: &HashSet<u64>) {
+        let jobs = self.same_size_items_missing_sha(sizes);
+        for (id, _, _, path) in jobs {
+            if let Some(sha) = compute_sha256_file(&path) {
+                self.set_item_sha256(&id, sha);
+            }
+        }
     }
 
     /// Synchronize in-memory metadata for items modified via `/internal/item/update` without full rescan.
@@ -716,6 +920,8 @@ fn load_info_dir(info_dir: &Path, dir_id: &str) -> Option<IndexedItem> {
         tags_lower,
         thumb_path,
         file_path,
+        dhash: None,
+        sha256: None,
     })
 }
 
@@ -958,23 +1164,76 @@ mod tests {
                 client_id: "c1".to_string(),
                 filename: "UNFILED_SHOT.JPG".to_string(),
                 size: 500,
+                ..Default::default()
             },
             DuplicateCandidate {
                 client_id: "c2".to_string(),
                 filename: "unfiled_shot.jpg".to_string(),
                 size: 999,
+                ..Default::default()
             },
             DuplicateCandidate {
                 client_id: "c3".to_string(),
                 filename: "测试灵感.png".to_string(),
                 size: 100,
+                ..Default::default()
             },
         ]);
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].client_id, "c1");
         assert_eq!(matches[0].existing_item_id, "item2");
+        assert_eq!(matches[0].match_kind, "filename_size");
+        assert_eq!(matches[0].similarity, 100);
         assert_eq!(matches[1].client_id, "c3");
         assert_eq!(matches[1].existing_item_id, "item1");
+
+        // Test SHA-256 match with different filename & perceptual dHash match with different size
+        let fake_sha = "a".repeat(64);
+        idx.set_item_sha256("item1", fake_sha.clone());
+        idx.set_item_dhash("item2", 0x0123_4567_89ab_cdef);
+
+        let advanced = idx.check_duplicates(&[
+            DuplicateCandidate {
+                client_id: "sha1".to_string(),
+                filename: "totally_renamed.png".to_string(),
+                size: 100,
+                sha256: Some(fake_sha),
+                dhash: None,
+            },
+            DuplicateCandidate {
+                client_id: "vis_exact".to_string(),
+                filename: "recompressed_photo.webp".to_string(),
+                size: 321,
+                sha256: None,
+                dhash: Some("0123456789abcdef".to_string()),
+            },
+            DuplicateCandidate {
+                client_id: "vis_sim".to_string(),
+                filename: "resized_photo.jpg".to_string(),
+                size: 222,
+                sha256: None,
+                // flip 2 bits -> distance 2 -> similarity (62*100)/64 = 96%
+                dhash: Some(format!("{:016x}", 0x0123_4567_89ab_cdefu64 ^ 0b1010)),
+            },
+            DuplicateCandidate {
+                client_id: "diff".to_string(),
+                filename: "other.jpg".to_string(),
+                size: 222,
+                sha256: None,
+                dhash: Some("fedcba9876543210".to_string()),
+            },
+        ]);
+        assert_eq!(advanced.len(), 3);
+        assert_eq!(advanced[0].client_id, "sha1");
+        assert_eq!(advanced[0].match_kind, "exact_hash");
+        assert_eq!(advanced[0].existing_item_id, "item1");
+        assert_eq!(advanced[1].client_id, "vis_exact");
+        assert_eq!(advanced[1].match_kind, "visual_exact");
+        assert_eq!(advanced[1].similarity, 100);
+        assert_eq!(advanced[2].client_id, "vis_sim");
+        assert_eq!(advanced[2].match_kind, "visual_similar");
+        assert_eq!(advanced[2].distance, Some(2));
+        assert_eq!(advanced[2].similarity, 96);
 
         let updated = idx.apply_item_update(
             &["item2".to_string(), "missing".to_string()],
